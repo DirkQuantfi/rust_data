@@ -5,6 +5,10 @@ use hex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
+
+use dotenv::dotenv;
+use std::env;
+
 type HmacSha256 = Hmac<Sha256>;
 
 #[tokio::main]

@@ -1,6 +1,6 @@
 # BV_Rust
 
-BV_Rust is a Rust-based trading bot that connects to Binance and Bitvavo to calculate theoretical prices and manage market-making strategies.
+BV_Rust is a Rust-based trading bot that connects to Binance (spot and futures) and Bitvavo (spot) to calculate theoretical prices and manage market-making strategies on Bitvavo
 
 ---
 
@@ -10,12 +10,11 @@ BV_Rust is a Rust-based trading bot that connects to Binance and Bitvavo to calc
 - Git installed on your EC2 instance
 - API keys for Bitvavo (if you plan to send orders)
 
-
 ## How to Setup on AWS EC2
 
-1. **Connect to your EC2 instance**
+1. **Connect to your EC2 instance and clone repo**
 
-ssh ec2-user@<your-ec2-ip>
+ssh ec2-user@ your-ec2-ip
 
 Clone the repository
 
@@ -36,7 +35,7 @@ cargo build --release
 
 4. **Run the binary**
 
-./target/release/bv_rust
+cargo run --release --bin main1_1
 
 
 Run the binary on the AWS EC2 server (as ec2-user) because it connects to exchanges and relies on your server environment.

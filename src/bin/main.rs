@@ -12,6 +12,10 @@ use bv_rust::structures::{
     Strategy, PriceState, parse_binance_fut, parse_binance_spot, parse_bitvavo,
 };
 
+use dotenv::dotenv;
+use std::env;
+
+
 // --- Helper to print all prices ---
 async fn print_all_prices(state: Arc<Mutex<HashMap<String, PriceState>>>) {
     let map = state.lock().await;
