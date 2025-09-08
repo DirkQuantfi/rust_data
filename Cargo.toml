@@ -1,0 +1,46 @@
+[package]
+name = "bv_rust"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "main"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+futures-util = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.18", features = ["native-tls"] }
+serde_json = "1.0"
+hyperliquid_rust_sdk = { git = "https://github.com/hyperliquid-dex/hyperliquid-rust-sdk.git" }
+serde = { version = "1.0", features = ["derive"] }
+chrono = "0.4.27"
+ndarray = "=0.15.1"
+dotenv = "0.15"       
+time = "=0.3.39"
+futures = "0.3"
+env_logger = "0.11.8"
+alloy = "1.0.23"
+log = "0.4.27"
+ethers-core = "0.17" 
+ethers = "2.0.14"
+hex = "0.4"
+serde_with = "1.13"
+simd-json = "0.13"
+onnxruntime = "0.0.14"
+smallvec = "1.13" 
+# tract = { version = "0.20", features = ["onnx"] } # alternative way to specify features
+# For timing
+approx = "0.5" # tract might depend on this for float comparison
+#rustflags = ["-C", "target-cpu=native"]
+#ORT_STRATEGY = "system"
+core_affinity = "0.5"
+openssl = { version = "0.10", features = ["vendored"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+hmac = "0.12"
+sha2 = "0.10"
+
+
