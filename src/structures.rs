@@ -22,6 +22,7 @@ impl PriceState {
 #[derive(Debug, Clone)]
 pub struct Strategy {
     pub symbol: String,
+    pub primary: String,
     pub decimals: u8,
     pub min_position: f64,
     pub max_position: f64,
@@ -58,6 +59,7 @@ impl Strategy {
     pub fn new(symbol: String) -> Self {
         Self {
             symbol,
+            primary: "Futures".to_string(),
             decimals: 4,
             min_position: 0.0,
             max_position: 10.0,
