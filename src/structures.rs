@@ -66,7 +66,7 @@ impl Strategy {
             size: 1.0,
             bid_offset: 0.001,
             sell_offset: 0.001,
-            retention:0.0002,
+            retention:0.0004,
             skew: 0.0,
             position: 0.0,
             buy_trade_count: 0.0,
