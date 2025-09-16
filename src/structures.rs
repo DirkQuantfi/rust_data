@@ -1,4 +1,21 @@
 use std::collections::VecDeque;
+use std::time::{Instant, Duration};
+
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderStatus {
+    NoOrder,           // no order in the book
+    PendingNew,            // created but not yet acknowledged
+    New,           // confirmed by Bitvavo
+    Live,           // confirmed by Bitvavo
+    PendingCancel,  // cancel sent, waiting for confirmation
+    Canceled,       // confirmed canceled
+    Filled,         // completely filled
+    PartiallyFilled,// partially filled
+    Other   ,        // any other status
+}
+
+
 
 #[derive(Default)]
 pub struct PriceState {
@@ -22,6 +39,7 @@ impl PriceState {
 #[derive(Debug, Clone)]
 pub struct Strategy {
     pub symbol: String,
+    pub fx: String,
     pub primary: String,
     pub decimals: u8,
     pub min_position: f64,
@@ -30,7 +48,7 @@ pub struct Strategy {
     pub bid_offset: f64,    // in bps
     pub sell_offset: f64,   // in bps
     pub retention: f64,     // in bps
-    pub skew: f64,          // in bps per max position
+    pub skew_per_sz: f64,          // in bps per max position
     pub position: f64,
     pub buy_trade_count: f64,
     pub avg_buy_price: f64,
@@ -39,35 +57,49 @@ pub struct Strategy {
     pub price: f64,
     pub pnl: f64,
     pub pos: f64,
+
+    // ------------------- Buy side -------------------
     pub buy_order_q: f64,
     pub buy_order_p: f64,
-    pub buy_order_qmin1: f64,
-    pub buy_order_pmin1: f64,
+    pub buy_order_id: Option<String>,        // clientOrderId
+    pub buy_order_status: OrderStatus,    // status ("new", "open", "filled", "canceled")
+    pub buy_sent_at: Option<Instant>,   // ⬅ added
+
+    // ------------------- Sell side -------------------
     pub sell_order_q: f64,
     pub sell_order_p: f64,
-    pub sell_order_qmin1: f64,
-    pub sell_order_pmin1: f64,
-    pub start_pos: f64,
+    pub sell_order_id: Option<String>,       // clientOrderId
+    pub sell_order_status: OrderStatus,   // status
+    pub sell_sent_at: Option<Instant>,   // ⬅ added
+
+    // ------------------- Theo + Market -------------------
+    pub desired_position: f64,
+    pub start_position: f64,
+    pub pos_skew: f64,
     pub theo_bid: f64,
     pub theo_ask: f64,
     pub bid: f64,
     pub ask: f64,
 }
 
+
+
+
+
 impl Strategy {
-    /// Initialize a Strategy with symbol
     pub fn new(symbol: String) -> Self {
         Self {
             symbol,
+            fx: "EUR".to_string(),
             primary: "Futures".to_string(),
-            decimals: 4,
+            decimals: 2,
             min_position: 0.0,
             max_position: 10.0,
-            size: 1.0,
-            bid_offset: 0.001,
-            sell_offset: 0.001,
-            retention:0.0004,
-            skew: 0.0,
+            size: 0.03,
+            bid_offset: 0.00015,
+            sell_offset: 0.00015,
+            retention: 0.00005,
+            skew_per_sz: 0.000025,
             position: 0.0,
             buy_trade_count: 0.0,
             avg_buy_price: 0.0,
@@ -76,15 +108,26 @@ impl Strategy {
             price: 0.0,
             pnl: 0.0,
             pos: 0.0,
+
+            // buy side
             buy_order_p: 0.0,
-            sell_order_p: 0.0,
             buy_order_q: 0.0,
+            buy_order_id: None,
+            buy_order_status: OrderStatus::NoOrder,
+            buy_sent_at: None,  
+           
+            
+            // sell side
+            sell_order_p: 0.0,
             sell_order_q: 0.0,
-            buy_order_pmin1: 0.0,
-            sell_order_pmin1: 0.0,
-            buy_order_qmin1: 0.0,
-            sell_order_qmin1: 0.0,
-            start_pos: 0.0,
+            sell_order_id: None,
+            sell_order_status: OrderStatus::NoOrder,
+            sell_sent_at: None,  
+
+            // theo + market
+            desired_position: 1.5,
+            start_position: 0.0,
+            pos_skew: 0.0,
             theo_bid: 0.0,
             theo_ask: 0.0,
             bid: 0.0,
@@ -92,6 +135,7 @@ impl Strategy {
         }
     }
 }
+
 
 
 use serde::Deserialize;
