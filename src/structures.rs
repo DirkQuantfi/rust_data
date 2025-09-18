@@ -96,9 +96,9 @@ impl Strategy {
             min_position: 0.0,
             max_position: 10.0,
             size: 0.03,
-            bid_offset: 0.00015,
-            sell_offset: 0.00015,
-            retention: 0.00005,
+            bid_offset: 0.0002,
+            sell_offset: 0.0002,
+            retention: 0.000025,
             skew_per_sz: 0.000025,
             position: 0.0,
             buy_trade_count: 0.0,
@@ -125,7 +125,7 @@ impl Strategy {
             sell_sent_at: None,  
 
             // theo + market
-            desired_position: 1.5,
+            desired_position: 8.0,
             start_position: 0.0,
             pos_skew: 0.0,
             theo_bid: 0.0,

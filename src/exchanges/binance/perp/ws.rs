@@ -74,19 +74,19 @@ pub fn spawn_binance_futures_ws(
                                             let total_time = total_start.elapsed().as_micros();
 
                                             let ts_dt = DateTime::<Utc>::from_timestamp_millis(ts as i64).unwrap();
-                                            println!(
-                                                "[{}] [{}] bid={:.4}, ask={:.4} | net_latency={} ms | parse={}µs | state={}µs | theo={}µs | orders={}µs | total={}µs",
-                                                ts_dt.format("%Y-%m-%d %H:%M:%S%.3f"),
-                                                sym,
-                                                bid_px,
-                                                ask_px,
-                                                net_latency,
-                                                parse_time,
-                                                state_update_time,
-                                                theo_time,
-                                                order_time,
-                                                total_time
-                                            );
+                                           // println!(
+                                           //     "[{}] [{}] bid={:.4}, ask={:.4} | net_latency={} ms | parse={}µs | state={}µs | theo={}µs | orders={}µs | total={}µs",
+                                           //     ts_dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+                                          //      sym,
+                                           //     bid_px,
+                                           //     ask_px,
+                                           //     net_latency,
+                                          //      parse_time,
+                                           //     state_update_time,
+                                           //     theo_time,
+                                           //     order_time,
+                                           //     total_time
+                                           //);
                                         }
                                         Err(e) => {
                                             eprintln!("⚠️ Failed to update orders: {:?}", e);

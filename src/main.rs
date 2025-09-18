@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
     let fut_symbols = vec![format!("{}USDT", UL)];
     spawn_binance_futures_ws(fut_symbols, state.clone(), strat.clone(), ws_writer_bv.clone());
 
-    // --- 4️⃣ Periodic printing ---
+    // --- Periodic printing ---
     let state_clone_for_loop = state.clone();
     let strat_clone_for_loop = strat.clone();
     tokio::spawn(async move {
