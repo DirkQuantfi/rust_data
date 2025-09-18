@@ -199,9 +199,14 @@ pub async fn handle_fill(strat: Arc<Mutex<Strategy>>, value: &Value) {
     let side = value.get("side").and_then(|v| v.as_str());
     let amount_str = value.get("amount").and_then(|v| v.as_str());
     let price_str = value.get("price").and_then(|v| v.as_str());
-    let client_order_id = value.get("clientOrderId").and_then(|v| v.as_str());
+    // let client_order_id = value.get("clientOrderId").and_then(|v| v.as_str());
+    let client_order_id: String = value
+        .get("clientOrderId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("manual")
+        .to_string();
 
-    if let (Some(side), Some(amount_str), Some(price_str), Some(client_order_id)) =
+    if let (Some(side), Some(amount_str), Some(price_str), client_order_id) =
         (side, amount_str, price_str, client_order_id)
     {
         match (amount_str.parse::<f64>(), price_str.parse::<f64>()) {
@@ -234,11 +239,11 @@ pub async fn handle_fill(strat: Arc<Mutex<Strategy>>, value: &Value) {
 
                 // Update order status if it matches
                 match side {
-                    "buy" if strat.buy_order_id.as_deref() == Some(client_order_id) => {
+                    "buy" if strat.buy_order_id.as_deref() == Some(client_order_id.as_str()) => {
                         strat.buy_order_status = OrderStatus::Filled;
                         println!("[{}] BUY order {} filled", strat.symbol, client_order_id);
                     }
-                    "sell" if strat.sell_order_id.as_deref() == Some(client_order_id) => {
+                    "sell" if strat.sell_order_id.as_deref() == Some(client_order_id.as_str()) => {
                         strat.sell_order_status = OrderStatus::Filled;
                         println!("[{}] SELL order {} filled", strat.symbol, client_order_id);
                     }
