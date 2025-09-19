@@ -45,8 +45,8 @@ pub async fn update_theo(
 
             strat.pos_skew =  strat.skew_per_sz * strat.position / strat.size;
 
-            strat.theo_bid = (binance_bid / eur_bid) * (1.0 - (strat.bid_offset * (1 + strat.pos_skew)));
-            strat.theo_ask = (binance_ask / eur_ask) * (1.0 + (strat.ask_offset * (1 + strat.pos_skew)));
+            strat.theo_bid = (binance_bid / eur_bid) * (1.0 - (strat.bid_offset * (1.0 + strat.pos_skew)));
+            strat.theo_ask = (binance_ask / eur_ask) * (1.0 + (strat.sell_offset * (1.0 + strat.pos_skew)));
         }
     }
 

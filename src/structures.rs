@@ -126,7 +126,7 @@ impl Strategy {
             sell_sent_at: None,  
 
             // theo + market
-            balance = 0.0,
+            balance : 0.0,
             desired_position: 15000.0,
             start_position: 0.0,
             pos_skew: 0.0,
