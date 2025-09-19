@@ -74,6 +74,7 @@ pub struct Strategy {
 
     // ------------------- Theo + Market -------------------
     pub desired_position: f64,
+    pub balance: f64,
     pub start_position: f64,
     pub pos_skew: f64,
     pub theo_bid: f64,
@@ -92,12 +93,12 @@ impl Strategy {
             symbol,
             fx: "EUR".to_string(),
             primary: "Futures".to_string(),
-            decimals: 2,
+            decimals: 7,
             min_position: 0.0,
-            max_position: 10.0,
-            size: 0.03,
-            bid_offset: 0.0002,
-            sell_offset: 0.0002,
+            max_position: 15000.0,
+            size: 1000.0,
+            bid_offset: 0.001,
+            sell_offset: 0.001,
             retention: 0.000025,
             skew_per_sz: 0.000025,
             position: 0.0,
@@ -125,7 +126,8 @@ impl Strategy {
             sell_sent_at: None,  
 
             // theo + market
-            desired_position: 8.0,
+            balance = 0.0,
+            desired_position: 15000.0,
             start_position: 0.0,
             pos_skew: 0.0,
             theo_bid: 0.0,

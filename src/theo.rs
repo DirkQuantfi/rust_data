@@ -43,10 +43,10 @@ pub async fn update_theo(
             strat.bid = *bitvavo_bid;
             strat.ask = *bitvavo_ask;
 
-            strat.pos_skew = strat.skew_per_sz * (strat.desired_position - strat.position) / strat.size;
+            strat.pos_skew =  strat.skew_per_sz * strat.position / strat.size;
 
-            strat.theo_bid = (binance_bid / eur_ask) * (1.0 - strat.bid_offset)* (1.0 + strat.pos_skew);
-            strat.theo_ask = (binance_ask / eur_bid) * (1.0 + strat.sell_offset)* (1.0 + strat.pos_skew);
+            strat.theo_bid = (binance_bid / eur_bid) * (1.0 - (strat.bid_offset * (1 + strat.pos_skew)));
+            strat.theo_ask = (binance_ask / eur_ask) * (1.0 + (strat.ask_offset * (1 + strat.pos_skew)));
         }
     }
 
@@ -76,7 +76,7 @@ pub async fn update_orders_to_theo(
 
     let buy_price_changed = ((strat.theo_bid - strat.buy_order_p).abs() / strat.theo_bid) > strat.retention;
 
-    if buy_price_changed && strat.buy_order_status != OrderStatus::PendingNew {
+    if buy_price_changed && strat.buy_order_status != OrderStatus::PendingNew  {
         if let Some(order_id) = &strat.buy_order_id {
             // Cancel existing buy order
             let cancel_req = serde_json::json!({
@@ -93,30 +93,34 @@ pub async fn update_orders_to_theo(
             }
         }
 
-        strat.buy_order_p = (strat.theo_bid * 10f64.powi(strat.decimals as i32)).round() / 10f64.powi(strat.decimals as i32);
-
-        let client_order_id_buy = Uuid::new_v4().to_string();
-        let buy_order = CreateOrder {
-            action: "privateCreateOrder",
-            request_id: 1,
-            market: format!("{}-{}", strat.symbol, strat.fx),
-            side: "buy",
-            orderType: "limit",
-            amount: Some(&strat.size.to_string()),
-            amountQuote: None,
-            price: Some(strat.buy_order_p.to_string()),
-            timeInForce: Some("GTC"),
-            client_order_id: Some(&client_order_id_buy),
-            operator_id: Some(30001),
-        };
-        let buy_order_json = serde_json::to_string(&buy_order)?;
-        if let Err(e) = ws_writer_tx.send(Message::Text(buy_order_json)) {
-            eprintln!("[{}][{}] Failed to send new buy order: {:?}", now, strat.symbol, e);
+        if strat.position < strat.max_position {
+            strat.buy_order_p = (strat.theo_bid * 10f64.powi(strat.decimals as i32)).round() / 10f64.powi(strat.decimals as i32);
+    
+            let client_order_id_buy = Uuid::new_v4().to_string();
+            let buy_order = CreateOrder {
+                action: "privateCreateOrder",
+                request_id: 1,
+                market: format!("{}-{}", strat.symbol, strat.fx),
+                side: "buy",
+                orderType: "limit",
+                amount: Some(&strat.size.to_string()),
+                amountQuote: None,
+                price: Some(strat.buy_order_p.to_string()),
+                timeInForce: Some("GTC"),
+                client_order_id: Some(&client_order_id_buy),
+                operator_id: Some(30001),
+            };
+            let buy_order_json = serde_json::to_string(&buy_order)?;
+            if let Err(e) = ws_writer_tx.send(Message::Text(buy_order_json)) {
+                eprintln!("[{}][{}] Failed to send new buy order: {:?}", now, strat.symbol, e);
+            } else {
+                strat.buy_order_id = Some(client_order_id_buy.clone());
+                strat.buy_order_status = OrderStatus::PendingNew;
+                strat.buy_sent_at = Some(Instant::now());
+                println!("[{}][{}] Sent new buy order at {} (clientOrderId={})", now, strat.symbol, strat.buy_order_p, client_order_id_buy);
+            }
         } else {
-            strat.buy_order_id = Some(client_order_id_buy.clone());
-            strat.buy_order_status = OrderStatus::PendingNew;
-            strat.buy_sent_at = Some(Instant::now());
-            println!("[{}][{}] Sent new buy order at {} (clientOrderId={})", now, strat.symbol, strat.buy_order_p, client_order_id_buy);
+            println!("[{}][{}] Not quoting bid ->  maximum long position {} / {} ", now, strat.symbol, strat.position, strat.max_position);
         }
     }
 
@@ -149,30 +153,34 @@ pub async fn update_orders_to_theo(
             }
         }
 
-        strat.sell_order_p = (strat.theo_ask * 10f64.powi(strat.decimals as i32)).round() / 10f64.powi(strat.decimals as i32);
-
-        let client_order_id_sell = Uuid::new_v4().to_string();
-        let sell_order = CreateOrder {
-            action: "privateCreateOrder",
-            request_id: 2,
-            market: format!("{}-{}", strat.symbol, strat.fx),
-            side: "sell",
-            orderType: "limit",
-            amount: Some(&strat.size.to_string()),
-            amountQuote: None,
-            price: Some(strat.sell_order_p.to_string()),
-            timeInForce: Some("GTC"),
-            client_order_id: Some(&client_order_id_sell),
-            operator_id: Some(30001),
-        };
-        let sell_order_json = serde_json::to_string(&sell_order)?;
-        if let Err(e) = ws_writer_tx.send(Message::Text(sell_order_json)) {
-            eprintln!("[{}][{}] Failed to send new sell order: {:?}", now, strat.symbol, e);
+        if strat.position > -strat.max_position {
+            strat.sell_order_p = (strat.theo_ask * 10f64.powi(strat.decimals as i32)).round() / 10f64.powi(strat.decimals as i32);
+    
+            let client_order_id_sell = Uuid::new_v4().to_string();
+            let sell_order = CreateOrder {
+                action: "privateCreateOrder",
+                request_id: 2,
+                market: format!("{}-{}", strat.symbol, strat.fx),
+                side: "sell",
+                orderType: "limit",
+                amount: Some(&strat.size.to_string()),
+                amountQuote: None,
+                price: Some(strat.sell_order_p.to_string()),
+                timeInForce: Some("GTC"),
+                client_order_id: Some(&client_order_id_sell),
+                operator_id: Some(30001),
+            };
+            let sell_order_json = serde_json::to_string(&sell_order)?;
+            if let Err(e) = ws_writer_tx.send(Message::Text(sell_order_json)) {
+                eprintln!("[{}][{}] Failed to send new sell order: {:?}", now, strat.symbol, e);
+            } else {
+                strat.sell_order_id = Some(client_order_id_sell.clone());
+                strat.sell_order_status = OrderStatus::PendingNew;
+                strat.sell_sent_at = Some(Instant::now());
+                println!("[{}][{}] Sent new sell order at {} (clientOrderId={})", now, strat.symbol, strat.sell_order_p, client_order_id_sell);
+            }
         } else {
-            strat.sell_order_id = Some(client_order_id_sell.clone());
-            strat.sell_order_status = OrderStatus::PendingNew;
-            strat.sell_sent_at = Some(Instant::now());
-            println!("[{}][{}] Sent new sell order at {} (clientOrderId={})", now, strat.symbol, strat.sell_order_p, client_order_id_sell);
+            println!("[{}][{}] Not quoting ask ->  maximum short position {} / {} ", now, strat.symbol, strat.position, strat.max_position);
         }
     }
 
@@ -252,10 +260,6 @@ pub async fn update_orders_to_theo_old(
         }
     }
 
-
-
-
-  
 
    
 
