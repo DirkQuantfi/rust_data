@@ -61,6 +61,7 @@ pub async fn update_start_position(
             let start_pos = available + in_order;
 
             let mut s = strat.lock().await;
+            s.balance = available;
             s.start_position = start_pos - s.desired_position;
             s.position = start_pos - s.desired_position;
 
