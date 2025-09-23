@@ -4,3 +4,4 @@ pub mod init;
 pub mod theo;
 pub mod exchanges;
 pub mod domain;
+pub mod prediction;

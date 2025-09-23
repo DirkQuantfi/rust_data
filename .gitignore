@@ -1,7 +1,6 @@
 # Environment variables
 .env
 
-
 # Rust build output
 /target/
 **/*.rs.bk

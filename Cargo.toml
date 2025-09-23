@@ -48,5 +48,7 @@ dotenvy = "0.15"   # or latest version
 url = "2.5.7"
 once_cell = "1.21.3"
 uuid = { version = "1.4", features = ["v4"] }
+parking_lot = "0.12.4"
+rand = "0.8"
 
 

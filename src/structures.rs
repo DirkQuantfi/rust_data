@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::time::{Instant, Duration};
 
 
@@ -15,23 +16,34 @@ pub enum OrderStatus {
     Other   ,        // any other status
 }
 
-
-
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PriceState {
     pub buffer: VecDeque<(f64, f64, f64, f64, u64)>, // (bid_px, bid_sz, ask_px, ask_sz, ts)
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
 }
 
 impl PriceState {
-    pub fn push(&mut self, bid_px: f64, bid_sz: f64, ask_px: f64, ask_sz: f64, ts: u64) {
+    pub fn push(&mut self, bid_px: f64, bid_sz: f64, ask_px: f64, ask_sz: f64, ts: u64) -> bool {
+        let changed = match self.last() {
+            Some(&(prev_bid, _, prev_ask, _, _)) => prev_bid != bid_px || prev_ask != ask_px,
+            None => true,
+        };
+
         if self.buffer.len() >= 1 {
-            self.buffer.pop_front(); // remove old value
+            self.buffer.pop_front();
         }
         self.buffer.push_back((bid_px, bid_sz, ask_px, ask_sz, ts));
+
+        changed
     }
 
     pub fn last(&self) -> Option<&(f64, f64, f64, f64, u64)> {
         self.buffer.back()
+    }
+
+    pub fn bbo_volumes(&self) -> Option<(f64, f64)> {
+        self.last().map(|tuple| (tuple.1, tuple.3))
     }
 }
 
@@ -136,6 +148,16 @@ impl Strategy {
             ask: 0.0,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tick {
+    pub sym: String,
+    pub bid: f64,
+    pub bid_sz: f64,
+    pub ask: f64,
+    pub ask_sz: f64,
+    pub ts: u64,
 }
 
 
