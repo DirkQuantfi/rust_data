@@ -19,8 +19,8 @@ pub async fn update_start_position(
 ) -> Result<()> {
     dotenv().ok();
 
-    let api_key = env::var("BITVAVO_KEY")?;
-    let api_secret = env::var("BITVAVO_SECRET")?;
+    let api_key = env::var("BV_KEY")?;
+    let api_secret = env::var("BV_SECRET")?;
 
     let client = reqwest::Client::new();
     let path = "/v2/balance";

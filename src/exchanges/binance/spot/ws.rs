@@ -5,6 +5,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage, WebSoc
 use tokio::net::TcpStream;
 use futures_util::StreamExt;
 use chrono::{Utc, DateTime};
+use serde::Deserialize;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
 
 use crate::structures::{Strategy, PriceState};
 
@@ -26,10 +30,10 @@ pub fn spawn_binance_spot_ws(
                 while let Some(msg) = read.next().await {
                     if let Ok(WsMessage::Text(text)) = msg {
                         // --- parse incoming spot message ---
-                        if let Some((sym, bid_px, bid_sz, ask_px, ask_sz, ts)) = crate::structures::parse_binance_spot(&text) {
+                        if let Some((sym, bid_px, bid_sz, ask_px, ask_sz, ts)) = parse_binance_spot(&text) {
                             let mut map = state_clone.lock().await;
                             let entry = map.entry(format!("Spot-{}", sym)).or_default();
-                            entry.push(bid_px, bid_sz, ask_px, ask_sz, ts);
+                            entry.push_book(bid_px, bid_sz, ask_px, ask_sz, ts);
 
                             // Optional: print
                             //println!("[Spot] {} bid={:.4}, ask={:.4}", sym, bid_px, ask_px);
@@ -39,4 +43,20 @@ pub fn spawn_binance_spot_ws(
             }
         });
     }
+}
+
+
+pub fn parse_binance_spot(text: &str) -> Option<(String, f64, f64, f64, f64, u64)> {
+    let t: BinanceSpotBookTicker = serde_json::from_str(text).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some((t.symbol, t.bid_px.parse().ok()?, t.bid_sz.parse().ok()?, t.ask_px.parse().ok()?, t.ask_sz.parse().ok()?, now))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BinanceSpotBookTicker {
+    #[serde(rename = "s")] pub symbol: String,
+    #[serde(rename = "b")] pub bid_px: String,
+    #[serde(rename = "B")] pub bid_sz: String,
+    #[serde(rename = "a")] pub ask_px: String,
+    #[serde(rename = "A")] pub ask_sz: String,
 }

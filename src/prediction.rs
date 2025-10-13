@@ -27,7 +27,7 @@ pub fn update_features(
     ema_windows: &[usize],
     features: &mut FeatureState,
 ) {
-    if let Some((bid, bid_sz, ask, ask_sz, _ts)) = state.last() {
+    if let Some((bid, bid_sz, ask, ask_sz, _ts)) = state.last_book() {
         let mid = (bid + ask) / 2.0;
         let ema_map = features.mid_price_ema.entry(ul.to_string()).or_default();
 
@@ -70,18 +70,7 @@ pub fn parse_binance_fut(txt: &str) -> Option<(String, f64, f64, f64, f64, u64)>
     ))
 }
 
-/// Extract unique underlyings from feature list
-pub fn extract_uls_from_features(feature_list: &[String]) -> Vec<String> {
-    let mut uls = HashSet::new();
-    for f in feature_list {
-        if let Some(ul) = f.split('_').last() {
-            uls.insert(ul.to_string());
-        }
-    }
-    let mut uls_vec: Vec<String> = uls.into_iter().collect();
-    uls_vec.sort_unstable();
-    uls_vec
-}
+
 
 /// Spawn Binance Futures WS loop (multi-stream) and run inference
 pub async fn spawn_binance_futures_ws_inference<'a>(
@@ -111,7 +100,7 @@ pub async fn spawn_binance_futures_ws_inference<'a>(
                 let mut ps_map = price_states.write();
                 let state = ps_map.entry(sym.clone()).or_insert_with(PriceState::default);
 
-                if state.push(bid, bv1, ask, av1, ts) {
+                if state.push_book(bid, bv1, ask, av1, ts) {
                     let mut feat = features.write();
                     let start = Instant::now();
 

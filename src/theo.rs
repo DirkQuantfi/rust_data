@@ -18,43 +18,6 @@ use std::time::{Instant, Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
 
-
-
-/// Computes theoretical bid/ask based on current market data
-pub async fn update_theo(
-    mut strat: Strategy,
-    state: Arc<Mutex<HashMap<String, PriceState>>>,
-) -> Strategy {
-    let map = state.lock().await;
-
-    let binance_key = format!("{}-{}USDT", strat.primary, strat.symbol);
-    let eur_key = "Spot-EURUSDT".to_string();
-    let bitvavo_key = format!("Bitvavo-{}-EUR", strat.symbol);
-
-    if let (Some(binance), Some(eur), Some(bitvavo)) =
-        (map.get(&binance_key), map.get(&eur_key), map.get(&bitvavo_key))
-    {
-        if let (
-            Some((binance_bid, _, binance_ask, _, _)),
-            Some((eur_bid, _, eur_ask, _, _)),
-            Some((bitvavo_bid, _, bitvavo_ask, _, _)),
-        ) = (binance.buffer.back(), eur.buffer.back(), bitvavo.buffer.back())
-        {
-            strat.bid = *bitvavo_bid;
-            strat.ask = *bitvavo_ask;
-
-            strat.pos_skew =  strat.skew_per_sz * strat.position / strat.size;
-
-            strat.theo_bid = (binance_bid / eur_bid) * (1.0 - (strat.bid_offset * (1.0 + strat.pos_skew)));
-            strat.theo_ask = (binance_ask / eur_ask) * (1.0 + (strat.sell_offset * (1.0 + strat.pos_skew)));
-        }
-    }
-
-    strat
-}
-
-
-
 /// Updates buy/sell orders based on theoretical prices using channel-based WS writer
 pub async fn update_orders_to_theo(
     mut strat: Strategy,

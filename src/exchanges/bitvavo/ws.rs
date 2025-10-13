@@ -11,21 +11,22 @@ use tokio_tungstenite::{tungstenite::Message as WsMessage};
 use tokio::net::TcpStream;
 use url::Url;
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 use serde_json::Value;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-
 use crate::exchanges::bitvavo::types::AuthMessage;
-use crate::structures::{Strategy, OrderStatus};
+use crate::structures::{Strategy, PriceState, OrderStatus};
 use std::collections::HashMap;
 use anyhow::Result;
 
-
-use crate::structures::PriceState;
-use crate::structures::parse_bitvavo;
+#[derive(Debug, PartialEq, Eq)]
+enum BookUpdateResult {
+    Ok,
+    ResyncNeeded,
+}
 
 /// Type alias for the WebSocket stream
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -44,6 +45,7 @@ struct SubscribeMessage<'a> {
     action: &'a str,
     channels: Vec<Channel<'a>>,
 }
+
 type BvWsSplit = (
     SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
     SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
@@ -52,8 +54,8 @@ type BvWsSplit = (
 pub async fn bv_connect_authenticated_ws(
     symbols: &[String],
 ) -> anyhow::Result<BvWsSplit> {
-    let api_key = std::env::var("BITVAVO_KEY")?;
-    let api_secret = std::env::var("BITVAVO_SECRET")?;
+    let api_key = std::env::var("BV_KEY")?;
+    let api_secret = std::env::var("BV_SECRET")?;
 
     let url = Url::parse("wss://ws.bitvavo.com/v2/")?;
     let (ws_stream, _) = connect_async(url).await?;
@@ -110,9 +112,7 @@ pub async fn bv_connect_authenticated_ws(
     Ok((write, read))
 }
 
-
-
-// Spawn Bitvavo writer channel with supervised reader and Auto-reconnect on SendError, WS closure, or read error.
+/// Spawn Bitvavo writer channel with supervised reader and auto-reconnect
 pub fn spawn_writer_channel_with_feed(
     mut write_sink: SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
     mut read_stream: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
@@ -130,7 +130,6 @@ pub fn spawn_writer_channel_with_feed(
                 Some(msg) = rx.recv() => {
                     if let Err(e) = write_sink.send(msg).await {
                         eprintln!("[Bitvavo WS] Send error: {:?}. Reconnecting...", e);
-                        // reconnect WS
                         match bv_connect_authenticated_ws(&symbols).await {
                             Ok((new_write, new_read)) => {
                                 println!("✅ Reconnected Bitvavo WS after send error");
@@ -199,92 +198,57 @@ pub async fn handle_fill(strat: Arc<Mutex<Strategy>>, value: &Value) {
     let side = value.get("side").and_then(|v| v.as_str());
     let amount_str = value.get("amount").and_then(|v| v.as_str());
     let price_str = value.get("price").and_then(|v| v.as_str());
-    // let client_order_id = value.get("clientOrderId").and_then(|v| v.as_str());
     let client_order_id: String = value
         .get("clientOrderId")
         .and_then(|v| v.as_str())
         .unwrap_or("manual")
         .to_string();
 
-    if let (Some(side), Some(amount_str), Some(price_str), client_order_id) =
-        (side, amount_str, price_str, client_order_id)
-    {
-        match (amount_str.parse::<f64>(), price_str.parse::<f64>()) {
-            (Ok(amount), Ok(price)) => {
-                // Always update trade counts and position
-                match side {
-                    "buy" => {
-                        strat.buy_trade_count += amount;
-                        strat.avg_buy_price = if strat.buy_trade_count > 0.0 {
-                            (strat.avg_buy_price * (strat.buy_trade_count - amount) + price * amount)
-                                / strat.buy_trade_count
-                        } else {
-                            price
-                        };
-                    }
-                    "sell" => {
-                        strat.sell_trade_count += amount;
-                        strat.avg_sell_price = if strat.sell_trade_count > 0.0 {
-                            (strat.avg_sell_price * (strat.sell_trade_count - amount)
-                                + price * amount)
-                                / strat.sell_trade_count
-                        } else {
-                            price
-                        };
-                    }
-                    _ => {}
+    if let (Some(side), Some(amount_str), Some(price_str)) = (side, amount_str, price_str) {
+        if let (Ok(amount), Ok(price)) = (amount_str.parse::<f64>(), price_str.parse::<f64>()) {
+            match side {
+                "buy" => {
+                    strat.buy_trade_count += amount;
+                    strat.avg_buy_price = if strat.buy_trade_count > 0.0 {
+                        (strat.avg_buy_price * (strat.buy_trade_count - amount) + price * amount)
+                            / strat.buy_trade_count
+                    } else { price };
                 }
-
-                strat.position += if side == "buy" { amount } else { -amount };
-
-                // Update order status if it matches
-                match side {
-                    "buy" if strat.buy_order_id.as_deref() == Some(client_order_id.as_str()) => {
-                        strat.buy_order_status = OrderStatus::Filled;
-                        println!("[{}] BUY order {} filled", strat.symbol, client_order_id);
-                    }
-                    "sell" if strat.sell_order_id.as_deref() == Some(client_order_id.as_str()) => {
-                        strat.sell_order_status = OrderStatus::Filled;
-                        println!("[{}] SELL order {} filled", strat.symbol, client_order_id);
-                    }
-                    _ => {
-                        println!(
-                            "[{}] {} fill received for unmatched order id {}",
-                            strat.symbol,
-                            side.to_uppercase(),
-                            client_order_id
-                        );
-                    }
+                "sell" => {
+                    strat.sell_trade_count += amount;
+                    strat.avg_sell_price = if strat.sell_trade_count > 0.0 {
+                        (strat.avg_sell_price * (strat.sell_trade_count - amount) + price * amount)
+                            / strat.sell_trade_count
+                    } else { price };
                 }
+                _ => {}
+            }
 
-                println!(
-                    "[{}] {} fill: amount = {}, price = {}, new position = {}, buy_count = {}, sell_count = {}, timestamp = {}",
+            strat.position += if side == "buy" { amount } else { -amount };
+
+            match side {
+                "buy" if strat.buy_order_id.as_deref() == Some(client_order_id.as_str()) => {
+                    strat.buy_order_status = OrderStatus::Filled;
+                    println!("[{}] BUY order {} filled", strat.symbol, client_order_id);
+                }
+                "sell" if strat.sell_order_id.as_deref() == Some(client_order_id.as_str()) => {
+                    strat.sell_order_status = OrderStatus::Filled;
+                    println!("[{}] SELL order {} filled", strat.symbol, client_order_id);
+                }
+                _ => println!(
+                    "[{}] {} fill received for unmatched order id {}",
                     strat.symbol,
                     side.to_uppercase(),
-                    amount,
-                    price,
-                    strat.position,
-                    strat.buy_trade_count,
-                    strat.sell_trade_count,
-                    Utc::now().to_rfc3339()
-                );
+                    client_order_id
+                ),
             }
-            _ => eprintln!(
-                "[{}] ⚠️ Could not parse fill amount or price: {} / {}",
-                strat.symbol, amount_str, price_str
-            ),
         }
-    } else {
-        eprintln!("[{}] ⚠️ Malformed fill message: {}", strat.symbol, value);
     }
 }
-
-
 
 /// Update order status
 pub async fn update_order_status(strat: Arc<Mutex<Strategy>>, value: &Value) {
     let mut strat = strat.lock().await;
-
     let action = value.get("action").and_then(|a| a.as_str());
 
     let (client_order_id, status_str, side_str) = if let Some(resp) = value.get("response") {
@@ -302,16 +266,11 @@ pub async fn update_order_status(strat: Arc<Mutex<Strategy>>, value: &Value) {
     };
 
     if let Some(client_order_id) = client_order_id {
-        // Handle Cancel ACKs
         if action == Some("privateCancelOrder") && status_str.is_none() {
             if strat.buy_order_id.as_deref() == Some(client_order_id) {
                 strat.buy_order_status = OrderStatus::Canceled;
-                println!("[{}] BUY order {} cancellation acknowledged", strat.symbol, client_order_id);
             } else if strat.sell_order_id.as_deref() == Some(client_order_id) {
                 strat.sell_order_status = OrderStatus::Canceled;
-                println!("[{}] SELL order {} cancellation acknowledged", strat.symbol, client_order_id);
-            } else {
-                println!("[{}] Cancel ACK for untracked order {}", strat.symbol, client_order_id);
             }
             return;
         }
@@ -322,31 +281,21 @@ pub async fn update_order_status(strat: Arc<Mutex<Strategy>>, value: &Value) {
                 "canceled" => OrderStatus::Canceled,
                 "pendingCancel" | "pending" => OrderStatus::PendingCancel,
                 "filled" => OrderStatus::Filled,
-                other => {
-                    eprintln!("[{}] ⚠️ Unexpected order status: {}", strat.symbol, other);
-                    OrderStatus::NoOrder
-                }
+                _ => OrderStatus::NoOrder,
             };
 
             match side_str {
                 "buy" if strat.buy_order_id.as_deref() == Some(client_order_id) => {
                     strat.buy_order_status = order_status.clone();
-                    println!("[{}] Updated BUY order {} to {:?} at {}", strat.symbol, client_order_id, order_status, Utc::now().to_rfc3339());
                 }
                 "sell" if strat.sell_order_id.as_deref() == Some(client_order_id) => {
                     strat.sell_order_status = order_status.clone();
-                    println!("[{}] Updated SELL order {} to {:?} at {}", strat.symbol, client_order_id, order_status, Utc::now().to_rfc3339());
                 }
-                _ => {
-                    eprintln!("[{}] ⚠️ Order update with unmatched clientOrderId={} side={:?}", strat.symbol, client_order_id, side_str);
-                }
+                _ => {}
             }
         }
-    } else {
-        eprintln!("[{}] ⚠️ Order update without clientOrderId: {}", strat.symbol, value);
     }
 }
-
 
 /// Create HMAC-SHA256 signature and return as hex string
 pub fn create_signature_hex(timestamp: i64, method: &str, path: &str, secret: &str) -> String {
@@ -354,42 +303,183 @@ pub fn create_signature_hex(timestamp: i64, method: &str, path: &str, secret: &s
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
     mac.update(message.as_bytes());
     let result = mac.finalize();
-    let code_bytes = result.into_bytes();
-    hex::encode(code_bytes)
+    hex::encode(result.into_bytes())
 }
 
+/// Bitvavo orderbook update message
+#[derive(Debug, Deserialize)]
+pub struct BitvavoBookMsg {
+    pub event: String,
+    pub market: String,
+    pub nonce: u64,
+    pub bids: Option<Vec<(String, String)>>,
+    pub asks: Option<Vec<(String, String)>>,
+}
 
-/// Spawn a Bitvavo MARKET feed WS task
+/// Spawn public Bitvavo market feed (orderbook)
 pub fn spawn_bitvavo_market_ws(
     symbols: Vec<String>,
     state: Arc<Mutex<HashMap<String, PriceState>>>,
 ) {
     tokio::spawn(async move {
-        if let Ok((mut ws_stream, _)) = connect_async("wss://ws.bitvavo.com/v2/").await {
-            println!("✅ Connected Bitvavo MARKET feed");
+        loop {
+            let ws_url = Url::parse("wss://ws.bitvavo.com/v2").unwrap();
+            println!("🌐 Connecting to Bitvavo market WS...");
 
-            // subscribe to book ticker for given symbols
-            let subscribe_msg = serde_json::json!({
+            // --- Connect before entering read loop ---
+            let (mut ws_stream, _) = match connect_async(ws_url.clone()).await {
+                Ok(v) => {
+                    println!("✅ Connected to Bitvavo market WS");
+                    v
+                }
+                Err(e) => {
+                    eprintln!("❌ Connection failed: {:?}. Retrying in 3s...", e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+            };
+
+            // --- Subscribe to book channel ---
+            let sub_msg = serde_json::json!({
                 "action": "subscribe",
-                "channels": [{ "name": "book", "markets": symbols }]
+                "channels": [
+                    { "name": "book", "markets": symbols }
+                ]
             });
-            if let Err(e) = ws_stream.send(WsMessage::Text(subscribe_msg.to_string())).await {
-                eprintln!("❌ Failed to send subscription to Bitvavo: {:?}", e);
-                return;
+
+            if let Err(e) = ws_stream.send(WsMessage::Text(sub_msg.to_string())).await {
+                eprintln!("❌ Failed to send subscription: {:?}", e);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
             }
 
-            let (_write, mut read) = ws_stream.split();
-            while let Some(msg) = read.next().await {
-                if let Ok(WsMessage::Text(text)) = msg {
-                    if let Some((sym, bid_px, bid_sz, ask_px, ask_sz, ts)) = parse_bitvavo(&text) {
-                        let mut map = state.lock().await;
-                        let entry = map.entry(format!("Bitvavo-{}", sym)).or_default();
-                        entry.push(bid_px, bid_sz, ask_px, ask_sz, ts);
+            println!("➡️ Subscribed: {}", sub_msg);
+
+            // Local book state: symbol -> (bids, asks, last_nonce)
+            let mut books: HashMap<String, (HashMap<String, f64>, HashMap<String, f64>, u64)> =
+                HashMap::new();
+
+            // --- Main read loop ---
+            while let Some(msg) = ws_stream.next().await {
+                match msg {
+                    Ok(WsMessage::Text(text)) => {
+                        if let Ok(book_msg) = serde_json::from_str::<BitvavoBookMsg>(&text) {
+                            if book_msg.event == "book" {
+                                handle_book_msg(&book_msg, &state, &mut books).await;
+                            }
+                        } else {
+                            eprintln!("⚠️ Non-JSON message: {}", text);
+                        }
                     }
+                    Ok(WsMessage::Ping(payload)) => {
+                        ws_stream.send(WsMessage::Pong(payload)).await.ok();
+                    }
+                    Ok(WsMessage::Close(frame)) => {
+                        eprintln!("🔌 WS closed: {:?}. Reconnecting...", frame);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("❌ WS error: {:?}. Reconnecting...", e);
+                        break;
+                    }
+                    _ => {}
                 }
             }
-        } else {
-            eprintln!("❌ Failed to connect Bitvavo MARKET feed");
+
+            println!("🔁 Reconnecting in 3 seconds...");
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
     });
+}
+
+/// Handle incremental orderbook messages and update shared state
+async fn handle_book_msg(
+    msg: &BitvavoBookMsg,
+    state: &Arc<Mutex<HashMap<String, PriceState>>>,
+    books: &mut HashMap<String, (HashMap<String, f64>, HashMap<String, f64>, u64)>,
+) {
+    let sym = msg.market.clone();
+    let entry = books.entry(sym.clone()).or_insert_with(|| (HashMap::new(), HashMap::new(), 0));
+    let (bids, asks, last_nonce) = entry;
+
+    // Detect missed messages (nonce gaps)
+    if msg.nonce != *last_nonce + 1 && *last_nonce != 0 {
+        eprintln!(
+            "⚠️ Nonce gap for {}: expected {}, got {}. Resyncing.",
+            sym,
+            *last_nonce + 1,
+            msg.nonce
+        );
+        bids.clear();
+        asks.clear();
+        *last_nonce = 0;
+    }
+
+    *last_nonce = msg.nonce;
+
+    // Apply bid updates
+    if let Some(bid_updates) = &msg.bids {
+        for (price_str, size_str) in bid_updates {
+            let size: f64 = size_str.parse().unwrap_or(0.0);
+            if size == 0.0 {
+                bids.remove(price_str);
+            } else {
+                bids.insert(price_str.clone(), size);
+            }
+        }
+    }
+
+    // Apply ask updates
+    if let Some(ask_updates) = &msg.asks {
+        for (price_str, size_str) in ask_updates {
+            let size: f64 = size_str.parse().unwrap_or(0.0);
+            if size == 0.0 {
+                asks.remove(price_str);
+            } else {
+                asks.insert(price_str.clone(), size);
+            }
+        }
+    }
+
+    // Compute best bid / ask
+    let best_bid = bids
+        .iter()
+        .filter_map(|(p, s)| p.parse::<f64>().ok().map(|px| (px, *s)))
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+    let best_ask = asks
+        .iter()
+        .filter_map(|(p, s)| p.parse::<f64>().ok().map(|px| (px, *s)))
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+    if let (Some((bid_px, bid_sz)), Some((ask_px, ask_sz))) = (best_bid, best_ask) {
+        let mut map = state.lock().await;
+        let entry = map.entry(format!("Bitvavo-{}", sym)).or_default();
+        entry.push_book(bid_px, bid_sz, ask_px, ask_sz, msg.nonce);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BitvavoTicker {
+    #[serde(rename = "market")] pub market: String,
+    #[serde(rename = "bid")] pub bid: String,
+    #[serde(rename = "ask")] pub ask: String,
+    #[serde(rename = "timestamp")] pub timestamp: u64,
+    #[serde(rename = "event")] pub event: String,
+}
+
+pub fn parse_bitvavo(text: &str) -> Option<(String, f64, f64, f64, f64, u64)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if v.get("event")?.as_str()? != "book" { return None; }
+    let market = v.get("market")?.as_str()?.to_string();
+    let bids = v.get("bids")?.as_array()?;
+    let asks = v.get("asks")?.as_array()?;
+    let (bid_px, bid_sz) = if let Some(b) = bids.get(0)?.as_array() {
+        (b[0].as_str()?.parse().ok()?, b[1].as_str()?.parse().ok()?)
+    } else { (0.0, 0.0) };
+    let (ask_px, ask_sz) = if let Some(a) = asks.get(0)?.as_array() {
+        (a[0].as_str()?.parse().ok()?, a[1].as_str()?.parse().ok()?)
+    } else { (0.0, 0.0) };
+    let ts = v.get("timestamp")?.as_u64()? / 1_000_000;
+    Some((market, bid_px, bid_sz, ask_px, ask_sz, ts))
 }
