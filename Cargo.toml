@@ -58,5 +58,6 @@ ort = { version = "2.0.0-rc.10", features = ["download-binaries", "ndarray"] }
 ndarray = "0.15"
 dashmap = "5"
 lazy_static = "1.4"
+urlencoding = "2.1.3"
 
 

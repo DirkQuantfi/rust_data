@@ -1,4 +1,4 @@
-use crate::structures::{Strategy, PriceState}; // import your structs
+use crate::structures::{Strategy, PriceState, OrderStatus};// import your structs
 use std::sync::Arc;                              // import Arc
 use tokio::sync::Mutex;                          // async-friendly Mutex
 use std::collections::HashMap;                  // import HashMap
@@ -12,7 +12,7 @@ use futures_util::stream::SplitSink;
 use futures_util::SinkExt;
 use anyhow::Result;
 use uuid::Uuid;
-use crate::structures::OrderStatus;
+
 use std::cmp::max;
 use std::time::{Instant, Duration};
 use tokio::sync::mpsc::UnboundedSender;
