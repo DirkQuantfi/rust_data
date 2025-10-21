@@ -8,8 +8,17 @@ pub struct Features {
 }
 
 impl Features {
+
+    /// Print all current features in a readable table
+    pub fn print(&self) {
+        if self.values.is_empty() {
+            println!("❌ No features stored yet.");
+            return;
+        }
+    }
+
     /// Update exponentially weighted features based on trade + book data
-    pub fn update_from_price_state(
+    pub fn update_after_trade(
         &mut self,
         sym: &str,
         ps: &PriceState,
@@ -25,7 +34,7 @@ impl Features {
         } else {
             price
         };
-        //println!("Book for {}: bid {:.2} ({:.2}), ask {:.2} ({:.2}), mid {:.2}", sym, bid, bid_amt, ask, ask_amt, mid);
+        //println!("Book for {}: bid {:.2} ({:.2}), ask {:.2} ({:.2}), mid {:.3}", sym, bid, bid_amt, ask, ask_amt, mid);
 
         // --- 2️⃣ Determine buy/sell volume ---
         let (buy_vol, sell_vol) = if side == "buy" {

@@ -5,3 +5,4 @@ pub mod theo;
 pub mod exchanges;
 pub mod domain;
 pub mod prediction;
+pub mod strategy;

@@ -62,12 +62,12 @@ pub async fn update_start_position(
 
             let mut s = strat.lock().await;
             s.balance = available;
-            s.start_position = start_pos - s.desired_position;
+            s.current_position = start_pos - s.desired_position;
             s.position = start_pos - s.desired_position;
 
             println!(
                 "[{}] Start position initialized: {} (available={} + inOrder={})",
-                s.symbol, s.start_position, available, in_order
+                s.symbol, s.current_position, available, in_order
             );
             break;
         }

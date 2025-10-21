@@ -9,6 +9,8 @@ use std::time::Instant;
 use serde_json::json;
 use std::env;
 use dotenvy::dotenv;
+use crate::exchanges::asterdex::rest;
+use std::time::Duration;
 
 // ✅ ORT 2.x imports
 use ort::tensor::Shape;
@@ -16,7 +18,8 @@ use ort::session::Session;
 use ort::value::Tensor;
 use crate::structures::{PriceState, Strategy, Features, OrderBook, OrderInfo, OrderStatus};
 
-use crate::exchanges::asterdex::rest::AsterRest;
+use crate::exchanges::asterdex::rest::{AsterRest};
+use crate::strategy::update_orders;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,15 +46,8 @@ pub fn spawn_binance_futures_ws(
     spans: Vec<usize>,
     orders: Arc<Mutex<OrderBook>>,
 ) {
-    let _ = &strat;
-
-    // ✅ Load environment (.env)
-    dotenv().ok();
-    let api_key = env::var("ASTER_KEY").expect("❌ Missing ASTER_API_KEY in .env");
-    let api_secret = env::var("ASTER_SECRET").expect("❌ Missing ASTER_API_SECRET in .env");
-
-    // ✅ Create shared Aster REST client
-    let rest_client = Arc::new(AsterRest::new(&api_key, &api_secret));
+        
+    let rest_client = Arc::new(AsterRest::new());
 
     for symbol in symbols {
         let state_clone = state.clone();
@@ -63,8 +59,8 @@ pub fn spawn_binance_futures_ws(
         let strat_clone = strat.clone();
 
         // 🧠 Load ONNX model + features
-        let model_path = format!("models/lgbm_perp_{}_TRADES.onnx", sym_upper);
-        let feature_path = format!("models/lgbm_perp_{}_TRADES_features.json", sym_upper);
+        let model_path = format!("models/lgbm_perp_{}USDT_TRADES.onnx", sym_upper);
+        let feature_path = format!("models/lgbm_perp_{}USDT_TRADES_features.json", sym_upper);
 
         println!("🧠 Loading ONNX model for {} → {}", sym_upper, model_path);
 
@@ -153,10 +149,10 @@ pub async fn handle_bookticker_msg(
         let ask_changed = last_ask.map_or(true, |v| (v - ask_px).abs() > 1e-8);
 
         if bid_changed || ask_changed {
-            println!(
-                "📘 [{}] 🟢 bid={:.2} ({:.3}) | 🔴 ask={:.2} ({:.3}) | ts={}",
-                sym, bid_px, bid_sz, ask_px, ask_sz, ts
-            );
+            //println!(
+            //    "📘 [{}] 🟢 bid={:.2} ({:.3}) | 🔴 ask={:.2} ({:.3}) | ts={}",
+            //    sym, bid_px, bid_sz, ask_px, ask_sz, ts
+            //);
             LAST_BOOK_BID.insert(key.clone(), bid_px);
             LAST_BOOK_ASK.insert(key, ask_px);
         }
@@ -181,13 +177,7 @@ pub async fn handle_trade_msg(
     if let Some((_symbol, price, qty, side, ts)) =
         crate::exchanges::binance::perp::ws::parse_binance_trade(text)
     {
-        // 💥 Print trade
-        if side == "buy" {
-            //println!("💥 [{}] 🟢 trade={} {:.3} @ {:.2} (ts={})", sym, side, qty, price, ts);
-        } else {
-            //println!("💥 [{}] 🔴 trade={} {:.3} @ {:.2} (ts={})", sym, side, qty, price, ts);
-        }
-
+       
         // --- 1️⃣ Update trade buffer
         {
             let mut map = state.lock().await;
@@ -207,17 +197,16 @@ pub async fn handle_trade_msg(
         if let Some(ps) = ps_snapshot {
             let mut feat_map = features.lock().await;
             let entry = feat_map.entry(sym.to_string()).or_default();
-            entry.update_from_price_state(sym, &ps, &spans, price, qty, &side);
+            entry.update_after_trade(sym, &ps, &spans, price, qty, &side);
 
             let count = TRADE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             
-            if count < 10_000 {
+            if count < 1_000 {
                 if count % 1000 == 0 {
                     println!("⏳ [{}] Processed {} trades — warming up...", sym, count);
                 }
                 return; // 🚫 skip trading until at least 10,000 trades
             }
-
 
             // --- Prepare input tensor from ordered features ---
             let feat_values: Vec<f32> = feature_names
@@ -241,117 +230,23 @@ pub async fn handle_trade_msg(
             let infer_time = t_infer.elapsed();
             let pred_val = *output_data.first().unwrap_or(&0.0);
             let scaled_pred = pred_val * 10_000.0;
-
-            //println!(
-            //    "🎯 Inference for {} | side={} | price={:.4} | qty={:.3} → pred={:.4} | infer={:.3}ms | unpack={:.3}ms",
-            //    sym,
-            //    side,
-            //    price,
-            //    qty,
-            //    scaled_pred,
-            //    infer_time.as_secs_f64() * 1000.0,
-            //    unpack_time.as_secs_f64() * 1000.0
-            //);
-
-           
-
-            // --- 4️⃣ Execute REST order if prediction is strong ---
-            if scaled_pred.abs() > 2.5 {
-                // 🧮 Calculate open order totals before sending new order
-                let (buy_total, sell_total) = calculate_open_orders_amount(orders.clone()).await;
-
-                // ✅ Access strategy snapshot
-                let strat_snapshot = {
-                    let s = strat.lock().await;
-                    s.clone()
-                };
-
-                let max_pos = strat_snapshot.max_position;
-
-                // 🧱 Prevent over-leverage per side
-                if scaled_pred > 2.0 &&buy_total >= max_pos {
-                    println!(
-                        "🚫 [{}] Skipping BUY — open BUY total {:.4} exceeds max {:.4},scaled pred{:.3}",
-                        sym, buy_total, max_pos,scaled_pred
-                    );
-                    return;
-                }
-                if scaled_pred < -2.0 && sell_total >= max_pos {
-                    println!(
-                        "🚫 [{}] Skipping SELL — open SELL total {:.4} exceeds max {:.4},scaled pred {:.3}",
-                        sym, sell_total, max_pos,scaled_pred
-                    );
-                    return;
-                }
-
-                let order_side = if scaled_pred > 0.0 { "BUY" } else { "SELL" };
-                let order_qty = 0.002;
-                let order_id = format!("{}-{}", sym, ts);
-
-                // ✅ Apply tick-size rounding
-                let tick_size = 0.1;
-                let order_price = if order_side == "BUY" {
-                    (price / tick_size).floor() * tick_size
-                } else {
-                    (price / tick_size).ceil() * tick_size
-                };
-
-                println!(
-                    "📤 [{}] Sending {} IOC order: {:.3} @ {:.2}",
-                    sym, order_side, order_qty, order_price
-                );
-
-                match rest_client
-                    .place_order(
-                        &format!("{}USDT", sym),
-                        order_side,
-                        "LIMIT",
-                        order_price,
-                        order_qty,
-                        "IOC",
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        println!("✅ Aster REST Response: {}", resp);
-
-                        // 🗂️ Insert into order book
-                        let mut order_map = orders.lock().await;
-                        order_map.insert(
-                            order_id.clone(),
-                            OrderInfo::new(&order_id, sym, order_side, order_price, order_qty),
-                        );
-
-                        // 🧮 Recalculate totals after new order
-                        drop(order_map);
-                        let (buy_total, sell_total) =
-                            calculate_open_orders_amount(orders.clone()).await;
-
-                        {
-                            let mut s = strat.lock().await;
-                            s.buy_orders_total = buy_total;
-                            s.sell_orders_total = sell_total;
-                        }
-
-                        println!(
-                            "📊 [{}] Updated totals → 🟢 BUY={:.4} | 🔴 SELL={:.4}",
-                            sym, buy_total, sell_total
-                        );
-                    }
-                    Err(e) => eprintln!("❌ REST order failed for {}: {:?}", sym, e),
-                };
-            }
+            let mid = PriceState::get_binance_mid(state.clone(), sym).await;
+            
+            // --- Call update_orders() every tick 
+            update_orders(
+                sym,
+                pred_val.into(),
+                mid,
+                ts,
+                orders.clone(),
+                rest_client.clone(),
+                strat.clone(),
+            ).await;
         } else {
             println!("⚠️ No PriceState yet for {} — skipping inference", sym);
         }
     }
 }
-
-
-
-
-
-
 
 /// Parse Binance bookTicker event
 pub fn parse_binance_fut(text: &str) -> Option<(String, f64, f64, f64, f64, u64)> {
@@ -413,3 +308,4 @@ pub async fn calculate_open_orders_amount(orders: Arc<Mutex<OrderBook>>) -> (f64
 
     (buy_total, sell_total)
 }
+

@@ -1,51 +1,160 @@
 use std::collections::HashMap;
 use std::time::{Instant, Duration};
-
+use serde::Deserialize;
+use tracing::{debug, info, warn, error};
 
 #[derive(Debug, Clone)]
 pub struct OrderInfo {
-    pub id: String,
+    pub id: String,                // Exchange-generated orderId (numeric, as string)
+    pub client_order_id: String,   // ✅ Your client-generated ID
     pub symbol: String,
-    pub side: String,
+    pub side: String,              // "BUY" or "SELL"
     pub price: f64,
-    pub qty: f64,
-    pub created_at: Instant, // 🕒 when order was sent
-    pub filled: bool,        // ✅ mark true once a fill is received
-    pub order_type: String,  // e.g., "IOC", "LIMIT"
+    pub qty: f64,                  // total order size
+    pub filled_qty: f64,           // ✅ how much is filled so far
+    pub created_at: Instant,
+    pub filled: bool,              // ✅ true once completely filled
+    pub order_type: String,        // "LIMIT", "IOC", "POST_ONLY", etc.
+    pub status: String,            // ✅ "NEW", "FILLED", "PARTIALLY_FILLED", "CANCELLED", etc.
+
+    // 🆕 Amendment tracking
+    pub inflight: bool,            // ✅ true if amend/cancel/place is in progress
+    pub intent_price: f64,         // ✅ target price we *want* it to be at (latest quote intent)
+}
+
+impl Default for OrderInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            client_order_id: String::new(),
+            symbol: String::new(),
+            side: String::new(),
+            price: 0.0,
+            qty: 0.0,
+            filled_qty: 0.0,
+            created_at: Instant::now(),
+            filled: false,
+            order_type: String::new(),
+            status: "NEW".to_string(),
+            inflight: false,
+            intent_price: 0.0,
+        }
+    }
 }
 
 impl OrderInfo {
-    pub fn new(id: &str, symbol: &str, side: &str, price: f64, qty: f64) -> Self {
+    /// 🆕 Create a new order record (before exchange confirmation)
+    pub fn new(
+        client_order_id: &str,
+        symbol: &str,
+        side: &str,
+        price: f64,
+        qty: f64,
+        order_type: &str,
+    ) -> Self {
         Self {
-            id: id.to_string(),
+            id: String::new(),
+            client_order_id: client_order_id.to_string(),
             symbol: symbol.to_string(),
             side: side.to_string(),
             price,
             qty,
+            filled_qty: 0.0,
             created_at: Instant::now(),
             filled: false,
-            order_type: "IOC".to_string(), // default IOC
+            order_type: order_type.to_string(),
+            status: "PENDING NEW".to_string(),
+            inflight: false,
+            intent_price: price,
         }
     }
 
-    /// Returns the order's age
+    /// 🕒 Returns how long ago the order was created
     pub fn age(&self) -> Duration {
         self.created_at.elapsed()
+    }
+
+    /// ➕ Update the filled quantity and set `filled = true` if fully executed
+    pub fn update_fill(&mut self, fill: f64) {
+        self.filled_qty += fill;
+        if self.filled_qty >= self.qty {
+            self.filled_qty = self.qty;
+            self.filled = true;
+            self.status = "FILLED".to_string();
+        } else if self.filled_qty > 0.0 {
+            self.status = "PARTIALLY_FILLED".to_string();
+        }
+    }
+
+    /// 🗑️ Mark the order as cancelled
+    pub fn mark_cancelled(&mut self) {
+        self.status = "CANCELLED".to_string();
+        self.filled = false;
+        self.inflight = false;
+    }
+
+    /// 🚀 Mark as inflight (pending amend/cancel/place)
+    pub fn mark_inflight(&mut self, new_intent: f64) {
+        self.inflight = true;
+        self.intent_price = new_intent;
+        debug!(
+            symbol = %self.symbol,
+            side = %self.side,
+            intent_price = self.intent_price,
+            "Marked inflight"
+        );
+    }
+
+    /// ✅ Clear inflight flag (after confirmation)
+    pub fn clear_inflight(&mut self) {
+        self.inflight = false;
+        debug!(symbol = %self.symbol, side = %self.side, "Cleared inflight");
+    }
+
+    /// 🎯 Set latest intent price (without toggling inflight)
+    pub fn set_intent_price(&mut self, px: f64) {
+        self.intent_price = px;
+    }
+
+    /// ✅ Returns true if this order is completely filled
+    pub fn is_fully_filled(&self) -> bool {
+        self.filled
     }
 }
 
 #[derive(Default, Debug, Clone)]
 pub struct OrderBook {
-    pub orders: HashMap<String, OrderInfo>,
+    pub orders: HashMap<String, OrderInfo>, // key = client_order_id
 }
 
 impl OrderBook {
-    pub fn insert(&mut self, id: String, info: OrderInfo) {
-        self.orders.insert(id, info);
+    /// ➕ Insert a new order (keyed by client_order_id)
+    pub fn insert(&mut self, client_order_id: String, info: OrderInfo) {
+        self.orders.insert(client_order_id, info);
     }
 
-    pub fn remove(&mut self, id: &str) {
-        self.orders.remove(id);
+    /// ❌ Remove an order entirely
+    pub fn remove(&mut self, client_order_id: &str) {
+        self.orders.remove(client_order_id);
+    }
+
+    /// 🚫 Mark an order as cancelled
+    pub fn mark_cancelled(&mut self, client_order_id: &str) {
+        if let Some(order) = self.orders.get_mut(client_order_id) {
+            order.mark_cancelled();
+            info!(
+                symbol = %order.symbol,
+                cid = %client_order_id,
+                "Marked order as CANCELLED"
+            );
+        }
+    }
+
+    /// 🔁 Mark inflight amendment on existing order
+    pub fn set_inflight(&mut self, client_order_id: &str, new_intent: f64) {
+        if let Some(order) = self.orders.get_mut(client_order_id) {
+            order.mark_inflight(new_intent);
+        }
     }
 
     /// 🧹 Remove stale IOC orders older than 1s without fills
@@ -54,11 +163,11 @@ impl OrderBook {
 
         self.orders.retain(|_, order| {
             if order.order_type == "IOC" && !order.filled && order.age() > Duration::from_secs(1) {
-                println!(
-                    "🕒 Removing stale IOC order {} ({}) — no fill after {:.2}s",
-                    order.id,
-                    order.symbol,
-                    order.age().as_secs_f64()
+                warn!(
+                    cid = %order.client_order_id,
+                    symbol = %order.symbol,
+                    age = order.age().as_secs_f64(),
+                    "Removing stale IOC order (no fill)"
                 );
                 false
             } else {
@@ -68,7 +177,43 @@ impl OrderBook {
 
         let after = self.orders.len();
         if before > after {
-            println!("🧹 Cleaned up {} stale IOC orders", before - after);
+            debug!(removed = before - after, "Cleaned up stale IOC orders");
         }
     }
+
+    /// 📋 Print all current orders with their status
+    pub fn print(&self) {
+        println!("------ Active Orders ------");
+        for (cid, order) in &self.orders {
+            println!(
+                "{} | {} | {} | {:.4}@{:.2} | filled={:.4}/{:.4} | status={} | inflight={} | intent={:.2} | exch_id={}",
+                cid,
+                order.symbol,
+                order.side,
+                order.qty,
+                order.price,
+                order.filled_qty,
+                order.qty,
+                order.status,
+                order.inflight,
+                order.intent_price,
+                order.id
+            );
+        }
+        println!("---------------------------");
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct AsterOrderResponse {
+    pub orderId: u64,
+    pub symbol: String,
+    pub status: String,
+    pub clientOrderId: String,
+    pub price: String,
+    pub avgPrice: String,
+    pub origQty: String,
+    pub executedQty: String,
+    pub side: String,
+    pub updateTime: u64,
 }

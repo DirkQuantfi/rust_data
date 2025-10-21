@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::time::{Instant, Duration};
 use serde::{Serialize, Deserialize};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 
 
@@ -18,8 +20,6 @@ pub enum OrderStatus {
     PartiallyFilled,// partially filled
     Other   ,        // any other status
 }
-
-
 /// Real-time market state: best bid/ask + last trade
 #[derive(Default, Clone)]
 pub struct PriceState {
@@ -84,6 +84,40 @@ impl PriceState {
             self.ask_amt.unwrap_or(0.0),
         )
     }
+
+    pub async fn get_binance_mid(
+        state: Arc<Mutex<HashMap<String, PriceState>>>,
+        sym: &str,
+    ) -> f64 {
+        // Lock the shared state asynchronously
+        let map = state.lock().await;
+
+        // Lookup the Binance Futures PriceState for the given symbol
+        map.get(&format!("Futures-{}USDT", sym))
+            .map(|ps| ps.get_mid()) // Use helper below
+            .unwrap_or(0.0)
+    }
+
+    /// 🧮 Compute midprice = (bid + ask) / 2.0
+    pub fn get_mid(&self) -> f64 {
+        match (self.bid, self.ask) {
+            (Some(b), Some(a)) if a > 0.0 && b > 0.0 => (a + b) / 2.0,
+            _ => 0.0,
+        }
+    }
+
+    /// 📏 Returns the spread = ask - bid (or 0.0 if missing)
+    pub fn get_spread(&self) -> f64 {
+        match (self.bid, self.ask) {
+            (Some(b), Some(a)) if a > b => a - b,
+            _ => 0.0,
+        }
+    }
+
+    /// ✅ Quick validity check (both bid and ask must exist)
+    pub fn is_valid(&self) -> bool {
+        self.bid.is_some() && self.ask.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +161,7 @@ pub struct Strategy {
     // ------------------- Theo + Market -------------------
     pub desired_position: f64,
     pub balance: f64,
-    pub start_position: f64,
+    pub current_position: f64,
     pub pos_skew: f64,
     pub theo_bid: f64,
     pub theo_ask: f64,
@@ -143,13 +177,13 @@ impl Strategy {
             fx: "EUR".to_string(),
             primary: "Futures".to_string(),
             decimals: 1,
-            min_position: -0.01,
-            max_position: 0.01,
-            size: 0.002,
-            bid_offset: 0.001,
-            sell_offset: 0.001,
+            min_position: -2.0,
+            max_position: 2.0,
+            size: 0.15,
+            bid_offset: 0.000225,
+            sell_offset: 0.000225,
             retention: 0.000025,
-            skew_per_sz: 0.000025,
+            skew_per_sz: 0.00005,
             position: 0.0,
             buy_trade_count: 0.0,
             avg_buy_price: 0.0,
@@ -179,7 +213,7 @@ impl Strategy {
             // theo + market
             balance : 0.0,
             desired_position: 15000.0,
-            start_position: 0.0,
+            current_position: 0.0,
             pos_skew: 0.0,
             theo_bid: 0.0,
             theo_ask: 0.0,
