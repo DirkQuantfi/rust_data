@@ -1,250 +1,202 @@
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{debug, info, error};
-use crate::structures::Strategy;
-use crate::exchanges::asterdex::rest::AsterRest;
-use crate::structures::orders::{OrderBook, OrderInfo};
+use tracing::{debug, error, info};
+use uuid::Uuid;
 
-/// 🔁 Update Orders with inflight-safe amend logic (using GTC)
+use crate::structures::Strategy;
+use crate::structures::orders::{OrderBook, OrderInfo};
+use crate::exchanges::bitvavo::client::BITVAVO_CLIENT;
+
+/// 🧠 Smart updater: create missing orders, or modify existing ones using clientOrderId
 pub async fn update_orders(
     sym: &str,
-    scaled_pred: f64,
+    pred: f64,
     mid: f64,
     ts: u64,
     orders: Arc<Mutex<OrderBook>>,
-    rest_client: Arc<AsterRest>,
     strat: Arc<Mutex<Strategy>>,
+    tick_size: f64, // ✅ Tick size for price rounding
 ) {
-    // --- 1️⃣ Snapshot strategy ---
+    // --- 1️⃣ Snapshot strategy state ---
     let s = { strat.lock().await.clone() };
     let bid_offset = s.bid_offset;
     let sell_offset = s.sell_offset;
     let retention = s.retention;
-    let skew_per_sz = s.skew_per_sz;
     let sz = s.size;
-    let pos = s.current_position;
-    let _max_pos = s.max_position;
-    let skew_adj = skew_per_sz * pos / sz;
-    let theo = mid * (1.0 + scaled_pred - skew_adj);
+    let pos = s.current_position-s.desired_position;
+    let skew_adj = s.skew_per_sz * pos / sz;
+    let theo = mid * (1.0 + pred - skew_adj);
 
-    println!(
-        "📈 theo {:.4}, mid {:.4}, pred {:.5} skew_adj {:.4}, pos {:.4}  ",
-        theo, mid,scaled_pred, skew_adj, pos
-    );
+    //println!(
+    //    "📈 theo {:.4}, mid {:.4}, pred {:.5}, skew_adj {:.4}, pos {:.4}",
+    //    theo, mid, pred, skew_adj, pos
+    //);
 
     let target_buy_px = theo * (1.0 - bid_offset);
     let target_sell_px = theo * (1.0 + sell_offset);
     let qty = sz;
 
-    debug!(
-        %sym, theo, pos, scaled_pred,
-        target_buy_px, target_sell_px,
-        "theo + target levels computed"
-    );
+    // --- 2️⃣ Lock orderbook for inspection ---
+    let mut ob = orders.lock().await;
 
-    // Helper to choose the "canonical" order price per side:
-    // Prefer an existing PENDING NEW (the replacement), else a NEW/WORKING, else None.
-    let choose_canonical_px = |ob: &OrderBook, side: &str| -> Option<f64> {
-        // Prefer PENDING NEW
-        if let Some(px) = ob.orders.values()
-            .filter(|o| o.side == side && o.status == "PENDING NEW")
-            .map(|o| o.intent_price)
-            .next()
-        {
-            return Some(px);
-        }
-        // Else a live NEW (or anything not cancelled/filled/pending-cancel)
-        ob.orders.values()
-            .filter(|o| o.side == side && o.status != "CANCELLED" && o.status != "FILLED" && o.status != "PENDING CANCEL")
-            .map(|o| o.intent_price)
-            .next()
+    let active_statuses = ["NEW", "PENDING NEW", "PENDING UPDATE", "PARTIALLY FILLED"];
+
+    let buy_count = ob
+        .orders
+        .values()
+        .filter(|o| o.side == "buy" && active_statuses.contains(&o.status.as_str()))
+        .count();
+    let sell_count = ob
+        .orders
+        .values()
+        .filter(|o| o.side == "sell" && active_statuses.contains(&o.status.as_str()))
+        .count();
+
+    // Helper: get first active order per side
+    let choose_order = |ob: &OrderBook, side: &str| -> Option<(String, f64)> {
+        ob.orders
+            .iter()
+            .find(|(_, o)| o.side == side && active_statuses.contains(&o.status.as_str()))
+            .map(|(id, o)| (id.clone(), o.intent_price))
     };
 
-    // --- 2️⃣ Determine current state (using canonical chooser) ---
-    let mut ob = orders.lock().await;
-    let current_buy_px = choose_canonical_px(&ob, "BUY");
-    let current_sell_px = choose_canonical_px(&ob, "SELL");
+    let buy_state = choose_order(&ob, "buy");
+    let sell_state = choose_order(&ob, "sell");
 
-    // --- 3️⃣ Determine which sides need update ---
-    let mut need_new_buy = false;
-    let mut need_new_sell = false;
+    // --- 3️⃣ Detect missing or drifted orders ---
+    let mut specs = Vec::new();
 
-    if let Some(px) = current_buy_px {
-        if px > theo * (1.0 - (bid_offset - retention))
-            || px < theo * (1.0 - (bid_offset + retention))
-        {
-            need_new_buy = true;
+    if let Some((id, px)) = buy_state {
+        let lower = theo * (1.0 - (bid_offset + retention));
+        let upper = theo * (1.0 - (bid_offset - retention));
+        if px < lower || px > upper {
+            specs.push(("buy", target_buy_px, Some(id)));
         }
-    } else {
-        need_new_buy = true;
+    } else if buy_count == 0 {
+        specs.push(("buy", target_buy_px, None));
     }
 
-    if let Some(px) = current_sell_px {
-        if px > theo * (1.0 + (sell_offset + retention))
-            || px < theo * (1.0 + (sell_offset - retention))
-        {
-            need_new_sell = true;
+    if let Some((id, px)) = sell_state {
+        let lower = theo * (1.0 + (sell_offset - retention));
+        let upper = theo * (1.0 + (sell_offset + retention));
+        if px < lower || px > upper {
+            specs.push(("sell", target_sell_px, Some(id)));
         }
-    } else {
-        need_new_sell = true;
+    } else if sell_count == 0 {
+        specs.push(("sell", target_sell_px, None));
     }
 
-    if !need_new_buy && !need_new_sell {
-        debug!(%sym, "Quotes within tolerance → skipping");
+    if specs.is_empty() {
+        debug!(%sym, "All orders within tolerance → skipping update");
         return;
     }
 
-    // --- 4️⃣ Iterate sides ---
-    let specs = [
-        ("BUY", target_buy_px, need_new_buy),
-        ("SELL", target_sell_px, need_new_sell),
-    ];
-
-    for (side, target_px, need) in specs {
-        if !need {
-            continue;
-        }
-
-        // Round to nearest 0.1 tick (floor for buy, ceil for sell)
-        let rounded_px = if side == "BUY" {
-            (target_px * 1000.0).floor() / 1000.0
+    // --- 4️⃣ Process updates and creations ---
+    for (side, new_px, existing_id_opt) in specs {
+        // ✅ Round to proper tick size
+        let rounded_px = if side == "buy" {
+            (new_px / tick_size).floor() * tick_size
         } else {
-            (target_px * 1000.0).ceil() / 1000.0
+            (new_px / tick_size).ceil() * tick_size
         };
 
-        
-        // convert to string with exactly 3 decimals
-        let rounded_px = format!("{:.3}", rounded_px);
-        
-        // parse back to f64 for API call (if the client requires float)
-        let rounded_px: f64 = rounded_px.parse().unwrap();
+        let price_str = format!("{:.2}", rounded_px);
+        let qty_str = format!("{:.3}", qty);
+        let market = format!("{}-EUR", sym.to_uppercase());
 
-        // --- 5️⃣ Short-circuit if there is already a PENDING NEW at this price ---
-        if let Some((pending_id, pending)) = ob.orders.iter_mut()
-            .find(|(_, o)| o.side == side && o.status == "PENDING NEW")
-        {
-            if (pending.intent_price - rounded_px).abs() < 1e-6 {
-                debug!(%sym, %side, %pending_id, price=rounded_px, "Pending-new already at target — skip");
-                continue;
-            } else {
-                // Update the pending replacement to new price; do NOT create another
-                pending.intent_price = rounded_px;
-                pending.inflight = true;
-                debug!(%sym, %side, %pending_id, new_price=rounded_px, "Updated existing PENDING NEW to new target");
-                continue;
-            }
-        }
-
-        // --- 6️⃣ If there's a live working order (not cancelled/filled/pending-cancel), AMEND it ---
-        if let Some((working_id, working)) = ob.orders.iter_mut().find(|(_, o)| {
-            o.side == side && o.status != "CANCELLED" && o.status != "FILLED" && o.status != "PENDING CANCEL" && o.status != "PENDING NEW"
-        }) {
-            if working.inflight && (working.intent_price - rounded_px).abs() < 1e-6 {
-                debug!(%sym, %side, %working_id, "Already inflight for same target — skip");
-                continue;
+        // --- 4a️⃣ Modify existing order via clientOrderId ---
+        if let Some(client_order_id) = existing_id_opt {
+            if let Some(order) = ob.orders.get_mut(&client_order_id) {
+                order.intent_price = rounded_px;
+                order.status = "PENDING UPDATE".into();
+                order.inflight = true;
             }
 
-            // Mark old order as pending cancel
-            working.status = "PENDING CANCEL".into();
-            working.inflight = true;
+            //println!("✏️  [{}] Updating {} → {:.2}", sym, client_order_id, rounded_px);
 
-            let old_id = working_id.clone();
-            let client_id = format!(
-                "{}{}{:08x}",
-                sym.to_uppercase(),
-                ts % 1_000_000,
-                rand::random::<u32>()
-            );
+            if let Some(global_client) = BITVAVO_CLIENT.get() {
+                let client = global_client.clone();
+                let market_s = market.clone();
+                let client_order_id_clone = client_order_id.clone();
+                let price_str = price_str.clone();
+                let qty_str = qty_str.clone();
 
-            // ✅ Insert the new replacement immediately
-            let mut new_info = OrderInfo::new(&client_id, sym, side, rounded_px, qty, "GTC");
-            new_info.status = "PENDING NEW".into();
-            new_info.inflight = true;
-            new_info.intent_price = rounded_px;
-            ob.insert(client_id.clone(), new_info);
+                tokio::spawn(async move {
+                    let mut c = client.lock().await;
 
-            println!(
-                "💾 [{}] Inserted amended order {} (replacing {}) before REST placement",
-                sym, client_id, old_id
-            );
-
-            // Spawn cancel + place in background
-            let rest = rest_client.clone();
-            let sym_s = sym.to_string();
-            let side_s = side.to_string();
-            let client_id_clone = client_id.clone();
-
-            debug!(%sym, %side, old=%old_id, new=%client_id, price=rounded_px, "starting inflight amend");
-
-            tokio::spawn(async move {
-                if let Err(e) = rest
-                    .cancel_order(&format!("{}USDT", sym_s), None, Some(&old_id))
-                    .await
-                {
-                    error!(%sym_s, %side_s, %old_id, ?e, "Cancel failed");
-                }
-
-                if let Err(e) = rest
-                    .place_order(
-                        &format!("{}USDT", sym_s),
-                        &side_s,
-                        rounded_px,
-                        qty,
-                        "GTC",
-                        Some(client_id_clone.as_str()),
-                    )
-                    .await
-                {
-                    error!(%sym_s, %side_s, %client_id_clone, ?e, "Order placement failed");
-                }
-            });
+                    // ✅ Use clientOrderId instead of orderId
+                    if let Err(e) = c
+                        .update_order(
+                            &market_s,
+                            Some(&client_order_id_clone), // clientOrderId
+                            Some(&price_str),
+                            Some(&qty_str),
+                            Some("GTC"),
+                        )
+                        .await
+                    {
+                        error!(
+                            %market_s,
+                            %client_order_id_clone,
+                            ?e,
+                            "❌ Bitvavo privateUpdateOrder failed (clientOrderId)"
+                        );
+                    } else {
+                        info!(
+                            %market_s,
+                            %client_order_id_clone,
+                            "✅ Bitvavo order updated via clientOrderId"
+                        );
+                    }
+                });
+            }
 
             continue;
         }
 
-        // --- 7️⃣ Otherwise, no live order on this side → place fresh ---
-        // Also guard again: if some race inserted a PENDING NEW above, skip.
-        if ob.orders.values().any(|o| o.side == side && o.status == "PENDING NEW") {
-            debug!(%sym, %side, "Detected PENDING NEW after scan — skip creating another");
+        // --- 4b️⃣ Prevent over-creation ---
+        if (side == "buy" && buy_count >= 1) || (side == "sell" && sell_count >= 1) {
+            println!("{}{}Skipping new order creation: max per side reached",sym, side);
             continue;
         }
 
-        let client_id = format!(
-            "{}{}{:08x}",
-            sym.to_uppercase(),
-            ts % 1_000_000,
-            rand::random::<u32>()
-        );
+        // --- 4c️⃣ Create new order ---
+        let client_id = Uuid::new_v4().to_string();
 
-        // ✅ Insert immediately before spawning REST
         let mut info = OrderInfo::new(&client_id, sym, side, rounded_px, qty, "GTC");
         info.status = "PENDING NEW".into();
         info.inflight = true;
         info.intent_price = rounded_px;
         ob.insert(client_id.clone(), info);
 
-        println!("💾 [{}] Inserted local order {} before REST placement", sym, client_id);
+        println!("🆕 [{}] Creating new order {} @ {:.2} ({})", sym, client_id, rounded_px, side);
 
-        // Spawn REST placement task
-        let rest = rest_client.clone();
-        let sym_s = sym.to_string();
-        let side_s = side.to_string();
-        let client_id_clone = client_id.clone();
+        if let Some(global_client) = BITVAVO_CLIENT.get() {
+            let client = global_client.clone();
+            let sym_s = market.clone();
+            let side_s = side.to_string();
+            let client_id_clone = client_id.clone();
+            let price_str = price_str.clone();
+            let qty_str = qty_str.clone();
 
-        tokio::spawn(async move {
-            if let Err(e) = rest
-                .place_order(
-                    &format!("{}USDT", sym_s),
-                    &side_s,
-                    rounded_px,
-                    qty,
-                    "GTC",
-                    Some(&client_id_clone),
-                )
-                .await
-            {
-                error!(%sym_s, %side_s, %client_id_clone, ?e, "Order placement failed");
-            }
-        });
+            tokio::spawn(async move {
+                let mut c = client.lock().await;
+
+                if let Err(e) = c
+                    .create_order(&sym_s, &side_s, &price_str, &qty_str, "GTC", &client_id_clone)
+                    .await
+                {
+                    error!(
+                        %sym_s, %side_s, %client_id_clone, ?e,
+                        "❌ Bitvavo create_order failed"
+                    );
+                } else {
+                    info!(
+                        %sym_s, %side_s, %client_id_clone,
+                        "✅ Bitvavo order created successfully"
+                    );
+                }
+            });
+        }
     }
 }

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::time::{Instant, Duration};
-use serde::Deserialize;
 use tracing::{debug, info, warn, error};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+
 
 #[derive(Debug, Clone)]
 pub struct OrderInfo {
@@ -202,6 +205,37 @@ impl OrderBook {
         }
         println!("---------------------------");
     }
+
+    /// 🧽 Remove all orders that are either filled or cancelled
+    pub fn cleanup_filled_and_cancelled(&mut self) {
+        let before = self.orders.len();
+
+        self.orders.retain(|_, order| {
+            let keep = !(order.status.eq_ignore_ascii_case("FILLED")
+                || order.status.eq_ignore_ascii_case("CANCELLED"));
+            if !keep {
+                debug!(
+                    cid = %order.client_order_id,
+                    symbol = %order.symbol,
+                    status = %order.status,
+                    "Removing {} order from book",
+                    order.status
+                );
+            }
+            keep
+        });
+
+        let after = self.orders.len();
+        if before > after {
+            info!(
+                removed = before - after,
+                remaining = after,
+                "Cleaned up filled/cancelled orders"
+            );
+        }
+    }
+
+
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -216,4 +250,44 @@ pub struct AsterOrderResponse {
     pub executedQty: String,
     pub side: String,
     pub updateTime: u64,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OrderStatus {
+    NoOrder,          // no order in the book
+    PendingNew,       // created but not yet acknowledged
+    New,              // confirmed by exchange
+    Live,             // confirmed active
+    PendingCancel,    // cancel sent, waiting for confirmation
+    Canceled,         // confirmed canceled
+    Filled,           // completely filled
+    PartiallyFilled,  // partially filled
+    Other,            // any other status
+}
+
+impl fmt::Display for OrderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrderStatus::NoOrder => write!(f, "NoOrder"),
+            OrderStatus::PendingNew => write!(f, "PendingNew"),
+            OrderStatus::New => write!(f, "New"),
+            OrderStatus::Live => write!(f, "Live"),
+            OrderStatus::PendingCancel => write!(f, "PendingCancel"),
+            OrderStatus::Canceled => write!(f, "Canceled"),
+            OrderStatus::Filled => write!(f, "Filled"),
+            OrderStatus::PartiallyFilled => write!(f, "PartiallyFilled"),
+            OrderStatus::Other => write!(f, "Other"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tick {
+    pub sym: String,
+    pub bid: f64,
+    pub bid_sz: f64,
+    pub ask: f64,
+    pub ask_sz: f64,
+    pub ts: u64,
 }

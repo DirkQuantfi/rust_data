@@ -1,43 +1,32 @@
-use std::{collections::HashMap, fs, sync::Arc};
-use tokio::sync::{mpsc::UnboundedSender, Mutex};
+use std::{collections::HashMap, fs, sync::Arc, time::Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as WsMessage};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use ndarray::Array2;
-use futures_util::SinkExt;
-use std::time::Instant;
-use serde_json::json;
-use std::env;
-use dotenvy::dotenv;
-use crate::exchanges::asterdex::rest;
-use std::time::Duration;
-
-// ✅ ORT 2.x imports
 use ort::tensor::Shape;
 use ort::session::Session;
 use ort::value::Tensor;
-use crate::structures::{PriceState, Strategy, Features, OrderBook, OrderInfo, OrderStatus};
-
-use crate::exchanges::asterdex::rest::{AsterRest};
-use crate::strategy::update_orders;
-
-use std::sync::atomic::{AtomicU64, Ordering};
-
-
+use chrono::Utc;
 use dashmap::DashMap;
 use lazy_static::lazy_static;
+use std::time::{SystemTime, UNIX_EPOCH,};
 
-// --- Global caches to avoid duplicate printing ---
-lazy_static! {
-    pub static ref LAST_BOOK_BID: DashMap<String, f64> = DashMap::new();
-    pub static ref LAST_BOOK_ASK: DashMap<String, f64> = DashMap::new();
-}
+
+use crate::structures::{
+    PriceState, Strategy, Features, OrderBook, TheoMap, Theo,
+};
+use crate::exchanges::asterdex::rest::AsterRest;
+use crate::strategy::update_orders;
 
 static TRADE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Spawns Binance Futures WS listeners:
-/// - @bookTicker → updates PriceState
-/// - @trade → updates features + runs inference + places Aster REST orders
+/// Global per-symbol pending trade counter
+lazy_static! {
+    pub static ref TRADE_PENDING: DashMap<String, AtomicU64> = DashMap::new();
+}
+
+/// Spawn Binance Futures WebSocket tasks for bookTicker + trade streams.
 pub fn spawn_binance_futures_ws(
     symbols: Vec<String>,
     state: Arc<Mutex<HashMap<String, PriceState>>>,
@@ -45,8 +34,8 @@ pub fn spawn_binance_futures_ws(
     features: Arc<Mutex<HashMap<String, Features>>>,
     spans: Vec<usize>,
     orders: Arc<Mutex<OrderBook>>,
+    theo_map: TheoMap, // ✅ pass theo map
 ) {
-        
     let rest_client = Arc::new(AsterRest::new());
 
     for symbol in symbols {
@@ -57,8 +46,9 @@ pub fn spawn_binance_futures_ws(
         let orders_clone = orders.clone();
         let rest_clone = rest_client.clone();
         let strat_clone = strat.clone();
+        let theo_map_outer = theo_map.clone();
 
-        // 🧠 Load ONNX model + features
+        // 🧠 Load ONNX model + feature names
         let model_path = format!("models/lgbm_perp_{}USDT_TRADES.onnx", sym_upper);
         let feature_path = format!("models/lgbm_perp_{}USDT_TRADES_features.json", sym_upper);
 
@@ -94,6 +84,7 @@ pub fn spawn_binance_futures_ws(
                 let orders_inner = orders_clone.clone();
                 let rest_inner = rest_clone.clone();
                 let strat_inner = strat_clone.clone();
+                let theo_map_inner = theo_map_outer.clone();
 
                 tokio::spawn(async move {
                     match connect_async(&stream_url).await {
@@ -117,8 +108,8 @@ pub fn spawn_binance_futures_ws(
                                             orders_inner.clone(),
                                             rest_inner.clone(),
                                             strat_inner.clone(),
-                                        )
-                                        .await;
+                                            theo_map_inner.clone(),
+                                        ).await;
                                     }
                                 }
                             }
@@ -131,7 +122,7 @@ pub fn spawn_binance_futures_ws(
     }
 }
 
-/// Handle Binance bookTicker updates → update shared PriceState
+/// Handle Binance bookTicker messages — update shared PriceState
 pub async fn handle_bookticker_msg(
     text: &str,
     state: Arc<Mutex<HashMap<String, PriceState>>>,
@@ -140,75 +131,80 @@ pub async fn handle_bookticker_msg(
         let mut map = state.lock().await;
         let entry = map.entry(format!("Futures-{}", sym)).or_default();
         entry.push_book(bid_px, bid_sz, ask_px, ask_sz, ts);
-
-        let key = format!("Futures-{}", sym);
-        let last_bid = LAST_BOOK_BID.get(&key).map(|v| *v);
-        let last_ask = LAST_BOOK_ASK.get(&key).map(|v| *v);
-
-        let bid_changed = last_bid.map_or(true, |v| (v - bid_px).abs() > 1e-8);
-        let ask_changed = last_ask.map_or(true, |v| (v - ask_px).abs() > 1e-8);
-
-        if bid_changed || ask_changed {
-            //println!(
-            //    "📘 [{}] 🟢 bid={:.2} ({:.3}) | 🔴 ask={:.2} ({:.3}) | ts={}",
-            //    sym, bid_px, bid_sz, ask_px, ask_sz, ts
-            //);
-            LAST_BOOK_BID.insert(key.clone(), bid_px);
-            LAST_BOOK_ASK.insert(key, ask_px);
-        }
     }
 }
 
-//// Handle Binance trade → inference → Aster REST order
+// Helper for microsecond-precision log timestamps
+#[inline(always)]
+fn ts_us() -> String {
+    let now = Utc::now();
+    format!("{}", now.format("%Y-%m-%dT%H:%M:%S%.6f"))
+}
+
+
+/// Handle Binance trade → feature update → ONNX inference → Theo update
 pub async fn handle_trade_msg(
     text: &str,
     sym: &str,
-    state: Arc<Mutex<std::collections::HashMap<String, PriceState>>>,
-    features: Arc<Mutex<std::collections::HashMap<String, Features>>>,
+    state: Arc<tokio::sync::Mutex<HashMap<String, PriceState>>>,
+    features: Arc<tokio::sync::Mutex<HashMap<String, Features>>>,
     spans: Vec<usize>,
-    session: Arc<Mutex<Session>>,
+    session: Arc<tokio::sync::Mutex<Session>>,
     feature_names: Arc<Vec<String>>,
-    orders: Arc<Mutex<OrderBook>>,
-    rest_client: Arc<AsterRest>,
-    strat: Arc<Mutex<Strategy>>, // ✅ new param
+    orders: Arc<tokio::sync::Mutex<OrderBook>>,
+    _rest_client: Arc<AsterRest>,               // not used here
+    strat: Arc<tokio::sync::Mutex<Strategy>>,
+    theo_map: TheoMap,
 ) {
-    let t_unpack = Instant::now();
+    let t_unpack_start = Instant::now();
 
-    if let Some((_symbol, price, qty, side, ts)) =
-        crate::exchanges::binance::perp::ws::parse_binance_trade(text)
-    {
-       
-        // --- 1️⃣ Update trade buffer
+    if let Some((_symbol, price, qty, side, ts)) = parse_binance_trade(text) {
+        // 1) mark trade pending
+        let sym_key = format!("Futures-{}USDT", sym);
+        let counter = TRADE_PENDING
+            .entry(sym_key.clone())
+            .or_insert_with(|| AtomicU64::new(0));
+        counter.fetch_add(1, Ordering::Relaxed);
+
+        // 2) update trade buffer
         {
             let mut map = state.lock().await;
-            let entry = map.entry(format!("Futures-{}USDT", sym)).or_default();
+            let entry = map.entry(sym_key.clone()).or_default();
             entry.push_trade(price, qty, side.clone(), ts);
         }
 
-        // --- 2️⃣ Snapshot latest book/trade state
+        // 3) snapshot
         let ps_snapshot = {
             let map = state.lock().await;
-            map.get(&format!("Futures-{}USDT", sym)).cloned()
+            map.get(&sym_key).cloned()
         };
 
-        let unpack_time = t_unpack.elapsed();
+        let unpack_time_ms = t_unpack_start.elapsed().as_micros() as f64 / 1000.0;
 
-        // --- 3️⃣ Update features + run ONNX inference
         if let Some(ps) = ps_snapshot {
+            // 4) feature update
+            let t_feat_start = Instant::now();
             let mut feat_map = features.lock().await;
             let entry = feat_map.entry(sym.to_string()).or_default();
             entry.update_after_trade(sym, &ps, &spans, price, qty, &side);
+            let feature_update_ms = t_feat_start.elapsed().as_micros() as f64 / 1000.0;
 
-            let count = TRADE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-            
-            if count < 1_000 {
-                if count % 1000 == 0 {
-                    println!("⏳ [{}] Processed {} trades — warming up...", sym, count);
-                }
-                return; // 🚫 skip trading until at least 10,000 trades
+            // mark processed
+            let pending_now = counter.fetch_sub(1, Ordering::Relaxed) - 1;
+
+            // per-trade log
+            //println!(
+            //    "{} 💹 [{}] ts={} | side={} | price={:.4} | qty={:.4} | pending={} | unpack={:.3} ms | feat={:.3} ms",
+            //    ts_us(), sym, ts, side, price, qty, pending_now, unpack_time_ms, feature_update_ms
+            //);
+
+            // run inference only when queue empty
+            if pending_now != 0 {
+                return;
             }
 
-            // --- Prepare input tensor from ordered features ---
+            // 5) inference
+            let t_infer_start = Instant::now();
             let feat_values: Vec<f32> = feature_names
                 .iter()
                 .map(|name| *entry.values.get(name).unwrap_or(&0.0) as f32)
@@ -217,38 +213,86 @@ pub async fn handle_trade_msg(
             let tensor = Tensor::from_array((vec![1, feat_values.len()], feat_values))
                 .expect("Failed to build input tensor");
 
-            // --- Inference ---
-            let t_infer = Instant::now();
             let output_data: Vec<f32> = {
                 let mut sess = session.lock().await;
                 let outputs = sess.run(ort::inputs![tensor]).expect("ONNX inference failed");
                 let (_shape, data_ref): (&Shape, &[f32]) =
-                    outputs[0].try_extract_tensor::<f32>().expect("extract failed");
+                    outputs[0].try_extract_tensor::<f32>().expect("Tensor extract failed");
                 data_ref.to_vec()
             };
 
-            let infer_time = t_infer.elapsed();
-            let pred_val = *output_data.first().unwrap_or(&0.0);
-            let scaled_pred = pred_val * 10_000.0;
-            let mid = PriceState::get_binance_mid(state.clone(), sym).await;
-            
-            // --- Call update_orders() every tick 
-            update_orders(
-                sym,
-                pred_val.into(),
-                mid,
-                ts,
-                orders.clone(),
-                rest_client.clone(),
-                strat.clone(),
-            ).await;
+            let infer_time_ms = t_infer_start.elapsed().as_micros() as f64 / 1000.0;
+
+            let local_now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i128;
+            let exchange_latency_ms = (local_now - ts as i128) as f64;
+
+            let pred_val = *output_data.first().unwrap_or(&0.0) as f64;
+            let pred_bps = pred_val * 10_000.0;
+
+            // mids
+            let mid_usdt = PriceState::get_binance_mid(state.clone(),&format!("Futures-{}USDT", sym)).await;
+            let eurusdt = PriceState::get_binance_mid(state.clone(), "Spot-EURUSDT").await;
+
+            // 🧠 ensure FX rate is valid
+            if eurusdt <= 0.0 {
+            println!("⚠️ [{}] Waiting for valid EURUSDT...", sym);
+            return; // skip until we have valid FX rate
+            }
+
+
+            // convert to EUR + apply prediction
+            let mid_eur = mid_usdt / eurusdt;
+            let fair_value_eur = mid_eur * (1.0 + pred_val);
+
+
+
+            // update theo
+            if let Some(theo) = theo_map.get(sym) {
+                theo.update(fair_value_eur, mid_eur, pred_val);
+            } else {
+                let new = Arc::new(Theo::new());
+                new.update(fair_value_eur, mid_eur, pred_val);
+                theo_map.insert(sym.to_string(), new);
+            }
+
+            //println!(
+            //    "{} ⚡ [{}] inference done | mid(USDT)={:.4} | fx(EURUSDT)={:.5} | mid(EUR)={:.4} | pred={:+.3} bps | fair(EUR)={:.4} | exch→local={:.3} ms | infer={:.3} ms",
+            //    ts_us(), sym, mid_usdt, eurusdt, mid_eur, pred_bps, fair_value_eur, exchange_latency_ms, infer_time_ms
+            //);
+
+            // 6) trigger Bitvavo order updater (async)
+            tokio::spawn({
+                let sym_s = sym.to_string();
+                let orders_cl = orders.clone();
+                let strat_cl = strat.clone();
+                let pred_for_update = pred_val;
+                let fair_for_update = fair_value_eur;
+                let ts_u64 = ts as u64;
+
+                async move {
+                    crate::strategy::update_orders(
+                        &sym_s,
+                        pred_for_update,
+                        fair_for_update, // pass fair in EUR for Bitvavo
+                        ts_u64,
+                        orders_cl,
+                        strat_cl,
+                        0.01,
+                    ).await;
+                }
+            });
         } else {
-            println!("⚠️ No PriceState yet for {} — skipping inference", sym);
+            println!("{} ⚠️ [{}] No PriceState yet — skipping inference", ts_us(), sym);
         }
     }
 }
 
-/// Parse Binance bookTicker event
+
+
+/// Parse Binance bookTicker message
 pub fn parse_binance_fut(text: &str) -> Option<(String, f64, f64, f64, f64, u64)> {
     let t: BinanceFutBookTicker = serde_json::from_str(text).ok()?;
     Some((
@@ -261,7 +305,7 @@ pub fn parse_binance_fut(text: &str) -> Option<(String, f64, f64, f64, f64, u64)
     ))
 }
 
-/// Parse Binance trade event
+/// Parse Binance trade message
 pub fn parse_binance_trade(text: &str) -> Option<(String, f64, f64, String, u64)> {
     let t: BinanceFutTrade = serde_json::from_str(text).ok()?;
     let price = t.price.parse::<f64>().ok()?;
@@ -270,7 +314,6 @@ pub fn parse_binance_trade(text: &str) -> Option<(String, f64, f64, String, u64)
     Some((t.symbol, price, qty, side, t.trade_time))
 }
 
-/// Binance bookTicker payload
 #[derive(Debug, Deserialize)]
 pub struct BinanceFutBookTicker {
     #[serde(rename = "s")] pub symbol: String,
@@ -281,7 +324,6 @@ pub struct BinanceFutBookTicker {
     #[serde(rename = "E")] pub event_time: u64,
 }
 
-/// Binance trade payload
 #[derive(Debug, Deserialize)]
 pub struct BinanceFutTrade {
     #[serde(rename = "s")] pub symbol: String,
@@ -293,11 +335,10 @@ pub struct BinanceFutTrade {
 
 pub async fn calculate_open_orders_amount(orders: Arc<Mutex<OrderBook>>) -> (f64, f64) {
     let orders = orders.lock().await;
-
     let mut buy_total = 0.0;
     let mut sell_total = 0.0;
 
-    for (_id, order) in orders.orders.iter() { 
+    for (_id, order) in orders.orders.iter() {
         let size = order.qty;
         match order.side.to_uppercase().as_str() {
             "BUY" => buy_total += size,
@@ -308,4 +349,3 @@ pub async fn calculate_open_orders_amount(orders: Arc<Mutex<OrderBook>>) -> (f64
 
     (buy_total, sell_total)
 }
-

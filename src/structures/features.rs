@@ -9,14 +9,36 @@ pub struct Features {
 
 impl Features {
 
-    /// Print all current features in a readable table
-    pub fn print(&self) {
+    pub fn print_features(map: &HashMap<String, Features>) {
+        if map.is_empty() {
+            println!("❌ No feature sets found.");
+            return;
+        }
+
+        println!("\n📈 ===== All Feature Sets =====");
+        for (sym, feats) in map {
+            println!("\n🔹 Symbol: {}", sym);
+            feats.print(); // calls the instance method
+        }
+        println!("=================================\n");
+    }
+
+
+
+    pub fn print(&self) {  // ✅ must be pub
         if self.values.is_empty() {
             println!("❌ No features stored yet.");
             return;
         }
+
+        println!("\n📊 ===== Feature Snapshot =====");
+        for (key, val) in &self.values {
+            println!("🔹 {:<30} : {:>12.6}", key, val);
+        }
+        println!("=================================\n");
     }
 
+    
     /// Update exponentially weighted features based on trade + book data
     pub fn update_after_trade(
         &mut self,
@@ -97,3 +119,4 @@ impl Features {
         //self.values.insert(format!("mid_{}", sym), mid);
     }
 }
+
