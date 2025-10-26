@@ -122,3 +122,59 @@ pub async fn print_all_features(features: Arc<Mutex<HashMap<String, Features>>>)
         println!("----------------------------------------------");
     }
 }
+
+use std::io::Write; // for stdout().flush()
+use dashmap::DashMap;
+use crate::structures::{Theo};
+
+pub async fn print_pnl_stats(
+    strat: Arc<Mutex<Strategy>>,
+    theo_map: Arc<DashMap<String, Arc<Theo>>>,
+    ul: &str,
+) {
+    // --- Lock strat briefly and copy needed fields ---
+    let (avg_buy_price, buy_trade_count, avg_sell_price, sell_trade_count) = {
+        let s = strat.lock().await;
+        (
+            s.avg_buy_price,
+            s.buy_trade_count,
+            s.avg_sell_price,
+            s.sell_trade_count,
+        )
+    }; // 🔓 unlock strat
+
+    // --- Read mid_price from Theo (Arc<RwLock<f64>>) ---
+    let current_price = theo_map
+        .get(ul)
+        .map(|entry| {
+            let lock = entry.value().mid_price.read(); // read RwLock<f64>
+            *lock
+        })
+        .unwrap_or(avg_buy_price);
+
+    // --- Compute PnL ---
+    let unrealized_pnl = if buy_trade_count > sell_trade_count {
+        (current_price - avg_buy_price) * (buy_trade_count - sell_trade_count)
+    } else {
+        0.0
+    };
+
+    let realized_pnl = if avg_sell_price > 0.0 {
+        (avg_sell_price - avg_buy_price) * sell_trade_count.min(buy_trade_count)
+    } else {
+        0.0
+    };
+
+    // --- Single-line print ---
+    print!(
+        "\r📊 [PNL] BUY(avg:{:>8.4},qty:{:>7.3}) | SELL(avg:{:>8.4},qty:{:>7.3}) | THEO:{:>8.4} | UNR:{:>9.4} | REAL:{:>9.4}     ",
+        avg_buy_price,
+        buy_trade_count,
+        avg_sell_price,
+        sell_trade_count,
+        current_price,
+        unrealized_pnl,
+        realized_pnl
+    );
+    std::io::stdout().flush().unwrap();
+}

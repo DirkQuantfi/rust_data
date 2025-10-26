@@ -7,57 +7,61 @@ edition = "2024"
 name = "main"
 path = "src/main.rs"
 
+# === Core Dependencies ===================================================
 [dependencies]
 anyhow = "1.0"
-futures-util = "0.3"
-tokio = { version = "1", features = ["full"] }
-
-tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
-
-
-
-
-serde_json = "1.0"
-hyperliquid_rust_sdk = { git = "https://github.com/hyperliquid-dex/hyperliquid-rust-sdk.git" }
-serde = { version = "1.0", features = ["derive"] }
-chrono = "0.4.27"
-strum_macros = "0.26"
-dotenv = "0.15"       
-time = "=0.3.39"
 futures = "0.3"
-env_logger = "0.11.8"
-alloy = "1.0.23"
-log = "0.4.27"
-ethers-core = "0.17" 
-ethers = "2.0.14"
+futures-util = "0.3"
+tokio = { version = "1.38", features = ["full"] }
+
+# === WebSocket + Networking ==============================================
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
+tokio-socks = "0.5"
+reqwest = { version = "0.12", features = ["socks", "json", "rustls-tls"] }
+url = "2"
 hex = "0.4"
-serde_with = "1.13"
-simd-json = "0.13"
-onnxruntime = "0.0.14"
-smallvec = "1.13" 
-# tract = { version = "0.20", features = ["onnx"] } # alternative way to specify features
-# For timing
-approx = "0.5" # tract might depend on this for float comparison
-#rustflags = ["-C", "target-cpu=native"]
-#ORT_STRATEGY = "system"
-core_affinity = "0.5"
-openssl = { version = "0.10", features = ["vendored"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 hmac = "0.12"
 sha2 = "0.10"
-base64 = "0.21"   # Bitvavo example encodes signature in base64
-dotenvy = "0.15"   # or latest version
-url = "2"
-once_cell = "1.21.3"
+base64 = "0.21"
+tokio-native-tls = "0.3"
+native-tls = "0.2"
+
+
+# === Serialization =======================================================
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_with = "1.13"
+
+# === Logging + Tracing ===================================================
+log = "0.4"
+env_logger = "0.11"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+# === Utilities ===========================================================
+chrono = "0.4"
+time = "=0.3.39"
+once_cell = "1.21"
 uuid = { version = "1.4", features = ["v4"] }
-parking_lot = "0.12.4"
 rand = "0.8"
-ort = { version = "2.0.0-rc.10", features = ["download-binaries", "ndarray"] }
-ndarray = "0.15"
+dotenv = "0.15"
+dotenvy = "0.15"
+parking_lot = "0.12"
 dashmap = "5"
 lazy_static = "1.4"
-urlencoding = "2.1.3"
+urlencoding = "2.1"
+core_affinity = "0.5"
+smallvec = "1.13"
+approx = "0.5"
+strum_macros = "0.26"
 
+# === Machine Learning ====================================================
+onnxruntime = "0.0.14"
+ort = { version = "2.0.0-rc.10", features = ["download-binaries", "ndarray"] }
+ndarray = "0.15"
 
+# === External SDKs =======================================================
+hyperliquid_rust_sdk = { git = "https://github.com/hyperliquid-dex/hyperliquid-rust-sdk.git" }
+ethers-core = "0.17"
+ethers = "2.0.14"
+alloy = "1.0.23"

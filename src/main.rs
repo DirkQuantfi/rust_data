@@ -5,14 +5,12 @@ use dashmap::DashMap;
 use dotenvy::dotenv;
 use tracing_subscriber::EnvFilter;
 
-use rust_lgbm::structures::{
-    Strategy, PriceState, Features, TheoMap, Theo, print_theos
-};
+use rust_lgbm::structures::{Strategy, PriceState, Features, TheoMap, Theo, print_theos};
 use rust_lgbm::structures::orders::OrderBook;
-use rust_lgbm::utils::{print_all_prices, check_orderbook};
+use rust_lgbm::utils::{print_all_prices, check_orderbook,print_pnl_stats};
 use rust_lgbm::exchanges::binance::perp::spawn_binance_futures_ws;
 use rust_lgbm::exchanges::binance::spot::spawn_binance_spot_ws;
-use rust_lgbm::exchanges::bitvavo::client::init_bitvavo_client;
+use rust_lgbm::exchanges::bitvavo::client::{init_bitvavo_client, BV_WS_CLIENT};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,12 +29,12 @@ async fn main() -> Result<()> {
     let strat    = Arc::new(Mutex::new(Strategy::new(UL.to_string())));
     let orders   = Arc::new(Mutex::new(OrderBook::default()));
     let features = Arc::new(Mutex::new(HashMap::<String, Features>::new()));
-    let spans    = vec![5, 50, 500];
+    let spans    = vec![3, 30, 300, 3000];
     let theo_map: TheoMap = Arc::new(DashMap::new());
     theo_map.insert(UL.to_string(), Arc::new(Theo::new()));
 
-    // === 3️⃣ Initialize Bitvavo WebSocket (connect + auth + writer loop) ===
-    println!("🚀 Connecting Bitvavo...");
+    // === 3️⃣ Connect to Bitvavo via SOCKS5 proxy ===
+    println!("🚀 Connecting Bitvavo client...");
     init_bitvavo_client(strat.clone(), orders.clone()).await?;
     println!("✅ Bitvavo connected & authenticated");
 
@@ -60,18 +58,24 @@ async fn main() -> Result<()> {
         theo_map.clone(),
     );
 
-    // === 7️⃣ Periodic diagnostics ===
+
+    // === 8️⃣ Periodic diagnostics ===
     {
+        let strat_clone    = strat.clone();
         let state_clone    = state.clone();
         let orders_clone   = orders.clone();
         let features_clone = features.clone();
         let theo_map_clone = theo_map.clone();
+
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 print_all_prices(state_clone.clone()).await;
                 check_orderbook(orders_clone.clone()).await;
                 print_theos(&theo_map_clone);
+                print_pnl_stats(strat_clone.clone(), theo_map_clone.clone(), UL).await;
+
+
                 let map = features_clone.lock().await;
                 Features::print_features(&map);
                 drop(map); // unlock early
@@ -81,13 +85,11 @@ async fn main() -> Result<()> {
                     let mut ob = orders_clone.lock().await;
                     ob.cleanup_filled_and_cancelled();
                 }
-    
-
             }
         });
     }
 
-    // === 8️⃣ Keep process alive ===
+    // === 9️⃣ Keep process alive ===
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
     }

@@ -3,6 +3,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 use uuid::Uuid;
 
+
 use crate::structures::Strategy;
 use crate::structures::orders::{OrderBook, OrderInfo};
 use crate::exchanges::bitvavo::client::BITVAVO_CLIENT;
@@ -128,10 +129,9 @@ pub async fn update_orders(
                     if let Err(e) = c
                         .update_order(
                             &market_s,
-                            Some(&client_order_id_clone), // clientOrderId
-                            Some(&price_str),
-                            Some(&qty_str),
-                            Some("GTC"),
+                            &client_order_id_clone, // clientOrderId
+                            &price_str,
+                            &qty_str,
                         )
                         .await
                     {
@@ -183,7 +183,7 @@ pub async fn update_orders(
                 let mut c = client.lock().await;
 
                 if let Err(e) = c
-                    .create_order(&sym_s, &side_s, &price_str, &qty_str, "GTC", &client_id_clone)
+                    .create_order(&sym_s, &side_s, &price_str, &qty_str, &"GTC".to_string(), &client_id_clone)
                     .await
                 {
                     error!(

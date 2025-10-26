@@ -10,6 +10,7 @@ use crate::structures::orders::OrderBook;
 // ─── Submodules ────────────────────────────────────────────────────────────────
 pub mod client;
 pub mod feed;
+pub mod orders;
 
 
 // ─── Re-exports ────────────────────────────────────────────────────────────────

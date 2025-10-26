@@ -1,24 +1,28 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
-use hmac::{Hmac, Mac};
+use hmac::Hmac;
+use hmac::digest::{KeyInit, Update, FixedOutput};
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc::{unbounded_channel, UnboundedSender}, Mutex};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedSender},
+    Mutex,
+};
+use tokio_native_tls::TlsConnector;
+use tokio_socks::tcp::Socks5Stream;
 use tokio_tungstenite::{
-    connect_async,
+    client_async,
     tungstenite::protocol::Message,
-    MaybeTlsStream,
     WebSocketStream,
 };
 use url::Url;
-use uuid::Uuid;
-
 use once_cell::sync::OnceCell;
 
-use crate::structures::{Strategy};
+use crate::structures::Strategy;
 use crate::structures::orders::OrderBook;
 use crate::exchanges::bitvavo::feed::handle_bitvavo_message;
 
@@ -48,16 +52,40 @@ impl BitvavoWebSocketClient {
         }
     }
 
-    // ─── Connect & Authenticate ───────────────────────────────────────
+    // ─── Connect & Authenticate (via SOCKS5 proxy) ────────────────────
     pub async fn connect_and_authenticate(
         &self,
-    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-        let url = Url::parse(&self.endpoint)?;
-        println!("🌐 Connecting to Bitvavo WS at {}...", url);
-        let (mut ws_stream, _) = connect_async(url).await?;
-        println!("✅ Connected to Bitvavo WS");
+    ) -> Result<WebSocketStream<tokio_native_tls::TlsStream<Socks5Stream<TcpStream>>>> {
+        let ws_url = &self.endpoint;
+        let url = Url::parse(ws_url)?;
+        let proxy_url = std::env::var("BITVAVO_SOCKS5_URL")
+            .map_err(|_| anyhow!("Missing BITVAVO_SOCKS5_URL in .env"))?;
 
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+        println!("🌐 Connecting to Bitvavo via SOCKS5 proxy...");
+        println!("🔌 Proxy: {}", proxy_url);
+
+        // --- SOCKS5 tunnel to ws.bitvavo.com:443 ---
+        let proxy_parts = proxy_url.trim_start_matches("socks5h://");
+        let proxy_addr = proxy_parts
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow!("Invalid proxy address"))?;
+        let socks_stream = Socks5Stream::connect(proxy_addr, "ws.bitvavo.com:443").await?;
+        println!("✅ SOCKS5 tunnel established");
+
+        // --- TLS handshake ---
+        let connector = TlsConnector::from(native_tls::TlsConnector::new()?);
+        let tls_stream = connector.connect("ws.bitvavo.com", socks_stream).await?;
+        println!("🔐 TLS handshake complete");
+
+        // --- WebSocket handshake ---
+        let (mut ws_stream, _) = client_async(url.clone(), tls_stream).await?;
+        println!("✅ WebSocket handshake successful");
+
+        // --- Authentication ---
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_millis() as i64;
         let signature = self.create_signature(timestamp);
 
         let auth_msg = json!({
@@ -67,6 +95,7 @@ impl BitvavoWebSocketClient {
             "timestamp": timestamp,
             "window": self.access_window,
         });
+
         println!("🔐 Sending authentication message...");
         ws_stream.send(Message::Text(auth_msg.to_string())).await?;
 
@@ -91,92 +120,51 @@ impl BitvavoWebSocketClient {
         Ok(ws_stream)
     }
 
-    // ─── Global Send Helper ───────────────────────────────────────────
-    pub async fn send_via_global(&self, msg: String) -> Result<()> {
-        if let Some(tx) = BV_WS_CLIENT.get() {
-            //println!("📤 [SEND] {}", msg);
-            tx.send(msg).map_err(|e| anyhow::anyhow!(e.to_string()))
-        } else {
-            anyhow::bail!("❌ Global Bitvavo sender missing");
-        }
-    }
-
-    /// ─── Create Order ────────────────────────────────────────────────
-    pub async fn create_order(
+    // ─── Reconnect Logic ─────────────────────────────────────────────
+    pub async fn reconnect(
         &self,
-        market: &str,
-        side: &str,
-        price: &str,
-        amount: &str,
-        tif: &str,
-        client_order_id: &str,  // ✅ must be provided by caller
-    ) -> Result<String> {
-        use serde_json::json;
-    
-        // ✅ Bitvavo WS order format (no local ID generation)
-        let msg = json!({
-            "action": "privateCreateOrder",
-            "market": market,
-            "side": side,
-            "orderType": "limit",
-            "amount": amount,
-            "price": price,
-            "timeInForce": tif,
-            "clientOrderId": client_order_id,
-            "operatorId": 1000
-        });
-    
-        println!("🧾 [CREATE ORDER] {} | side={}", client_order_id, side);
-        self.send_via_global(msg.to_string()).await?;
-        Ok(client_order_id.to_string())
-    }
-    
-
-    // ─── Update Order ────────────────────────────────────────────────
-    pub async fn update_order(
-        &self,
-        market: &str,
-        client_order_id: Option<&str>,
-        price: Option<&str>,
-        amount: Option<&str>,
-        tif: Option<&str>,
+        strat: Arc<Mutex<Strategy>>,
+        orders: Arc<Mutex<OrderBook>>,
     ) -> Result<()> {
-        let mut msg = json!({
-            "action": "privateUpdateOrder",
-            "market": market,
-            "operatorId": 1000,
-        });
+        eprintln!("♻️  Attempting Bitvavo reconnect...");
 
-        if let Some(cid) = client_order_id { msg["clientOrderId"] = json!(cid); }
-        if let Some(p) = price { msg["price"] = json!(p); }
-        if let Some(a) = amount { msg["amount"] = json!(a); }
-        if let Some(t) = tif { msg["timeInForce"] = json!(t); }
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match self.connect_and_authenticate().await {
+                Ok(ws_stream) => {
+                    let (write, read) = ws_stream.split();
+                    let sender = spawn_ws_loop(write, read, strat.clone(), orders.clone());
 
-        //println!("🧾 [UPDATE ORDER] {:?}", msg);
-        self.send_via_global(msg.to_string()).await?;
-        Ok(())
-    }
+                    if BV_WS_CLIENT.set(sender.clone()).is_err() {
+                        eprintln!("⚠️  BV_WS_CLIENT already initialized (reused).");
+                    } else {
+                        println!("✅ BV_WS_CLIENT re-initialized after reconnect");
+                    }
 
-    // ─── Cancel Order ────────────────────────────────────────────────
-    pub async fn cancel_order(&self, market: &str, client_order_id: &str) -> Result<()> {
-        let msg = json!({
-            "action": "privateCancelOrder",
-            "market": market,
-            "clientOrderId": client_order_id,
-            "operatorId": 1000,
-        });
-        //println!("🧾 [CANCEL ORDER] {}", client_order_id);
-        self.send_via_global(msg.to_string()).await?;
-        Ok(())
+                    println!("✅ Bitvavo reconnected and authenticated!");
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!(
+                        "❌ Reconnect attempt {} failed: {} — retrying in 3s...",
+                        attempt, e
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    continue;
+                }
+            }
+        }
     }
 
     // ─── Sign Request ────────────────────────────────────────────────
     fn create_signature(&self, timestamp: i64) -> String {
         let msg = format!("{}GET/v2/websocket", timestamp);
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.api_secret.as_bytes())
+        let mut mac = HmacSha256::new_from_slice(self.api_secret.as_bytes())
             .expect("HMAC can take key of any size");
         mac.update(msg.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        let result = mac.finalize_fixed();
+        hex::encode(result)
     }
 }
 
@@ -211,10 +199,16 @@ pub async fn init_bitvavo_client(
     println!("🚀 Bitvavo connected & authenticated");
     Ok(())
 }
+
 // ─── WS Handler (writer + reader) ───────────────────────────────────
 fn spawn_ws_loop(
-    mut write: futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
-    mut read: futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    mut write: futures_util::stream::SplitSink<
+        WebSocketStream<tokio_native_tls::TlsStream<Socks5Stream<TcpStream>>>,
+        Message,
+    >,
+    mut read: futures_util::stream::SplitStream<
+        WebSocketStream<tokio_native_tls::TlsStream<Socks5Stream<TcpStream>>>,
+    >,
     strat: Arc<Mutex<Strategy>>,
     orders: Arc<Mutex<OrderBook>>,
 ) -> UnboundedSender<String> {
@@ -225,21 +219,15 @@ fn spawn_ws_loop(
 
         loop {
             tokio::select! {
-                // ✅ Incoming WS messages
                 Some(in_msg) = read.next() => {
                     match in_msg {
                         Ok(Message::Text(txt)) => {
-                            //println!("📨 [RECV] {}", txt);
                             match serde_json::from_str::<Value>(&txt) {
-                                Ok(val) => {
-                                    // ✅ Updated to pass strategy too
-                                    handle_bitvavo_message(val, strat.clone(), orders.clone()).await;
-                                }
+                                Ok(val) => handle_bitvavo_message(val, strat.clone(), orders.clone()).await,
                                 Err(e) => eprintln!("⚠️ [PARSE ERROR] {}", e),
                             }
                         }
                         Ok(Message::Ping(payload)) => {
-                            println!("📡 [PING] Received");
                             if let Err(e) = write.send(Message::Pong(payload)).await {
                                 eprintln!("❌ [PING ERROR] {}", e);
                             }
@@ -256,9 +244,7 @@ fn spawn_ws_loop(
                     }
                 }
 
-                // ✅ Outgoing WS messages
                 Some(msg) = rx.recv() => {
-                    //println!("📤 [SEND LOOP] {}", msg);
                     if let Err(e) = write.send(Message::Text(msg)).await {
                         eprintln!("❌ [WS SEND ERROR] {:?}", e);
                         break;
