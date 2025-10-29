@@ -61,10 +61,10 @@ async fn main() -> Result<()> {
 
     use core_affinity::CoreId;
 
-    let core_bin_book = CoreId { id: 3 };
+    let core_bin_book = CoreId { id: 1 };
     spawn_bookticker_with_drain("eth".to_string(), perp_state.clone(), core_bin_book);
     
-    let core_bin_trades = CoreId { id: 3 }; // pick an available core
+    let core_bin_trades = CoreId { id: 1 }; // pick an available core
 
     // Spawn the pinned-core Trade WS for ETH
     spawn_binance_futures_trade_ws_pinned("ETH".to_string(),perp_state.clone(),fx_state.clone(),bv_state.clone(), spans.clone(),  theo.clone(), core_bin_trades,);

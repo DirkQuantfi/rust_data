@@ -73,7 +73,7 @@ pub fn spawn_bookticker_with_drain(
                         // Drain all pending messages quickly
                         loop {
                             let msg = tokio::time::timeout(
-                                std::time::Duration::from_nanos(100),
+                                std::time::Duration::from_nanos(1000),
                                 read.next()
                             )
                             .await;
@@ -94,7 +94,7 @@ pub fn spawn_bookticker_with_drain(
 
                         if let Some(txt) = latest {
                             if drained_count > 1 {
-                                println!("⚡ [{}] drained {} queued messages", sym_upper, drained_count - 1);
+                                //println!("⚡ [{}] drained {} queued messages", sym_upper, drained_count - 1);
                             }
 
                             // Parse exchange timestamp from JSON
