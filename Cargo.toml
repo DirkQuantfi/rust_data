@@ -65,3 +65,5 @@ hyperliquid_rust_sdk = { git = "https://github.com/hyperliquid-dex/hyperliquid-r
 ethers-core = "0.17"
 ethers = "2.0.14"
 alloy = "1.0.23"
+atomic_float = "1.1.0"
+watch = "0.2.3"

@@ -11,9 +11,11 @@ use crate::structures::orders::OrderBook;
 pub mod client;
 pub mod feed;
 pub mod orders;
+pub mod market;
 
 
 // ─── Re-exports ────────────────────────────────────────────────────────────────
 pub use client::BitvavoWebSocketClient;
 pub use feed::{handle_bitvavo_message, update_order_status};
+pub use client::BITVAVO_CLIENT;
 

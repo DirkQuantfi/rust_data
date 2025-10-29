@@ -134,7 +134,13 @@ impl BitvavoWebSocketClient {
             match self.connect_and_authenticate().await {
                 Ok(ws_stream) => {
                     let (write, read) = ws_stream.split();
-                    let sender = spawn_ws_loop(write, read, strat.clone(), orders.clone());
+                    let sender = spawn_ws_loop(
+                        write,
+                        read,
+                        strat.clone(),
+                        orders.clone(),
+                        Arc::new(Mutex::new(self.clone_for_reconnect())),
+                    );
 
                     if BV_WS_CLIENT.set(sender.clone()).is_err() {
                         eprintln!("⚠️  BV_WS_CLIENT already initialized (reused).");
@@ -154,6 +160,15 @@ impl BitvavoWebSocketClient {
                     continue;
                 }
             }
+        }
+    }
+
+    fn clone_for_reconnect(&self) -> Self {
+        Self {
+            api_key: self.api_key.clone(),
+            api_secret: self.api_secret.clone(),
+            access_window: self.access_window,
+            endpoint: self.endpoint.clone(),
         }
     }
 
@@ -177,12 +192,12 @@ pub async fn init_bitvavo_client(
     let api_secret = std::env::var("BV_SECRET")?;
 
     println!("🔧 Initializing Bitvavo client...");
-    let client = BitvavoWebSocketClient::new(api_key, api_secret);
-    let ws_stream = client.connect_and_authenticate().await?;
+    let client = Arc::new(Mutex::new(BitvavoWebSocketClient::new(api_key, api_secret)));
+    let ws_stream = client.lock().await.connect_and_authenticate().await?;
     let (write, read) = ws_stream.split();
 
     println!("⚙️  Starting Bitvavo WS loop...");
-    let sender = spawn_ws_loop(write, read, strat.clone(), orders.clone());
+    let sender = spawn_ws_loop(write, read, strat.clone(), orders.clone(), client.clone());
 
     if BV_WS_CLIENT.set(sender.clone()).is_err() {
         eprintln!("⚠️ BV_WS_CLIENT already initialized!");
@@ -190,7 +205,7 @@ pub async fn init_bitvavo_client(
         println!("✅ BV_WS_CLIENT global sender ready");
     }
 
-    if BITVAVO_CLIENT.set(Arc::new(Mutex::new(client))).is_err() {
+    if BITVAVO_CLIENT.set(client.clone()).is_err() {
         eprintln!("⚠️ BITVAVO_CLIENT already initialized!");
     } else {
         println!("✅ BITVAVO_CLIENT client stored globally");
@@ -211,6 +226,7 @@ fn spawn_ws_loop(
     >,
     strat: Arc<Mutex<Strategy>>,
     orders: Arc<Mutex<OrderBook>>,
+    client: Arc<Mutex<BitvavoWebSocketClient>>, // ⬅ added
 ) -> UnboundedSender<String> {
     let (tx, mut rx) = unbounded_channel::<String>();
 
@@ -259,6 +275,19 @@ fn spawn_ws_loop(
         }
 
         println!("🛑 Bitvavo WS handler stopped");
+
+        // ⬇️ Auto-reconnect
+        {
+            let client = client.clone();
+            let strat = strat.clone();
+            let orders = orders.clone();
+            tokio::spawn(async move {
+                eprintln!("🔄 Attempting Bitvavo auto-reconnect...");
+                if let Err(e) = client.lock().await.reconnect(strat, orders).await {
+                    eprintln!("❌ Auto-reconnect failed: {}", e);
+                }
+            });
+        }
     });
 
     tx
