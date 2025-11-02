@@ -12,15 +12,16 @@ impl BitvavoWebSocketClient {
         }
     }
 
-    // ─── Create Order ────────────────────────────────────────────────
+    // ─── Create Order (with optional postOnly) ────────────────────────────────
     pub async fn create_order(
         &self,
-        market: &String,
-        side: &String,
-        price: &String,
-        amount: &String,
-        tif: &String,
-        client_order_id: &String,
+        market: &str,
+        side: &str,
+        price: &str,
+        amount: &str,
+        tif: &str,
+        client_order_id: &str,
+        post_only: bool, // ✅ new argument
     ) -> Result<String> {
         let msg = json!({
             "action": "privateCreateOrder",
@@ -30,22 +31,23 @@ impl BitvavoWebSocketClient {
             "amount": amount,
             "price": price,
             "timeInForce": tif,
+            "postOnly": post_only, // ✅ ensures it will not take liquidity
             "clientOrderId": client_order_id,
             "operatorId": 1000
         });
 
-        //println!("🧾 [CREATE ORDER] {} | side={}", client_order_id, side);
         self.send_via_global(msg.to_string()).await?;
-        Ok(client_order_id.clone())
+        Ok(client_order_id.to_string())
     }
 
-    // ─── Update Order ────────────────────────────────────────────────
+    // ─── Update Order (with optional postOnly) ────────────────────────────────
     pub async fn update_order(
         &self,
-        market: &String,
-        client_order_id: &String,
-        price: &String,
-        amount: &String,
+        market: &str,
+        client_order_id: &str,
+        price: &str,
+        amount: &str,
+        post_only: bool, // ✅ new argument
     ) -> Result<()> {
         let msg = json!({
             "action": "privateUpdateOrder",
@@ -53,16 +55,16 @@ impl BitvavoWebSocketClient {
             "clientOrderId": client_order_id,
             "price": price,
             "amount": amount,
+            "postOnly": post_only, // ✅ ensure update respects maker-only rule
             "operatorId": 1000,
         });
 
-        //println!("✏️ [UPDATE ORDER] {}", client_order_id);
         self.send_via_global(msg.to_string()).await?;
         Ok(())
     }
 
     // ─── Cancel Order ────────────────────────────────────────────────
-    pub async fn cancel_order(&self, market: &String, client_order_id: &String) -> Result<()> {
+    pub async fn cancel_order(&self, market: &str, client_order_id: &str) -> Result<()> {
         let msg = json!({
             "action": "privateCancelOrder",
             "market": market,
@@ -70,7 +72,6 @@ impl BitvavoWebSocketClient {
             "operatorId": 1000,
         });
 
-        //println!("❌ [CANCEL ORDER] {}", client_order_id);
         self.send_via_global(msg.to_string()).await?;
         Ok(())
     }

@@ -1,284 +1,60 @@
-use std::collections::HashMap;
-use std::time::{Instant, Duration};
-use tracing::{debug, info, warn, error};
-use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap; // still useful for some utility use-cases
+use tracing::{debug, info, warn};
+use serde::{Deserialize, Serialize};
+use dashmap::DashMap;
+use atomic_float::AtomicF64;
 
-
-
-#[derive(Debug, Clone)]
-pub struct OrderInfo {
-    pub id: String,                // Exchange-generated orderId (numeric, as string)
-    pub client_order_id: String,   // ✅ Your client-generated ID
-    pub symbol: String,
-    pub side: String,              // "BUY" or "SELL"
-    pub price: f64,
-    pub qty: f64,                  // total order size
-    pub filled_qty: f64,           // ✅ how much is filled so far
-    pub created_at: Instant,
-    pub filled: bool,              // ✅ true once completely filled
-    pub order_type: String,        // "LIMIT", "IOC", "POST_ONLY", etc.
-    pub status: String,            // ✅ "NEW", "FILLED", "PARTIALLY_FILLED", "CANCELLED", etc.
-
-    // 🆕 Amendment tracking
-    pub inflight: bool,            // ✅ true if amend/cancel/place is in progress
-    pub intent_price: f64,         // ✅ target price we *want* it to be at (latest quote intent)
+// =========================
+// 🧠 Lock-free Market Tick
+// =========================
+#[derive(Debug)]
+pub struct TickState {
+    sym: String,
+    bid: AtomicF64,
+    bid_sz: AtomicF64,
+    ask: AtomicF64,
+    ask_sz: AtomicF64,
+    ts: AtomicU64,
 }
 
-impl Default for OrderInfo {
-    fn default() -> Self {
+impl TickState {
+    pub fn new(sym: &str) -> Self {
         Self {
-            id: String::new(),
-            client_order_id: String::new(),
-            symbol: String::new(),
-            side: String::new(),
-            price: 0.0,
-            qty: 0.0,
-            filled_qty: 0.0,
-            created_at: Instant::now(),
-            filled: false,
-            order_type: String::new(),
-            status: "NEW".to_string(),
-            inflight: false,
-            intent_price: 0.0,
-        }
-    }
-}
-
-impl OrderInfo {
-    /// 🆕 Create a new order record (before exchange confirmation)
-    pub fn new(
-        client_order_id: &str,
-        symbol: &str,
-        side: &str,
-        price: f64,
-        qty: f64,
-        order_type: &str,
-    ) -> Self {
-        Self {
-            id: String::new(),
-            client_order_id: client_order_id.to_string(),
-            symbol: symbol.to_string(),
-            side: side.to_string(),
-            price,
-            qty,
-            filled_qty: 0.0,
-            created_at: Instant::now(),
-            filled: false,
-            order_type: order_type.to_string(),
-            status: "PENDING NEW".to_string(),
-            inflight: false,
-            intent_price: price,
+            sym: sym.to_string(),
+            bid: AtomicF64::new(0.0),
+            bid_sz: AtomicF64::new(0.0),
+            ask: AtomicF64::new(0.0),
+            ask_sz: AtomicF64::new(0.0),
+            ts: AtomicU64::new(0),
         }
     }
 
-    /// 🕒 Returns how long ago the order was created
-    pub fn age(&self) -> Duration {
-        self.created_at.elapsed()
+    pub fn update(&self, bid: f64, bid_sz: f64, ask: f64, ask_sz: f64, ts: u64) {
+        self.bid.store(bid, Ordering::Relaxed);
+        self.bid_sz.store(bid_sz, Ordering::Relaxed);
+        self.ask.store(ask, Ordering::Relaxed);
+        self.ask_sz.store(ask_sz, Ordering::Relaxed);
+        self.ts.store(ts, Ordering::Relaxed);
     }
 
-    /// ➕ Update the filled quantity and set `filled = true` if fully executed
-    pub fn update_fill(&mut self, fill: f64) {
-        self.filled_qty += fill;
-        if self.filled_qty >= self.qty {
-            self.filled_qty = self.qty;
-            self.filled = true;
-            self.status = "FILLED".to_string();
-        } else if self.filled_qty > 0.0 {
-            self.status = "PARTIALLY_FILLED".to_string();
+    pub fn snapshot(&self) -> Tick {
+        Tick {
+            sym: self.sym.clone(),
+            bid: self.bid.load(Ordering::Relaxed),
+            bid_sz: self.bid_sz.load(Ordering::Relaxed),
+            ask: self.ask.load(Ordering::Relaxed),
+            ask_sz: self.ask_sz.load(Ordering::Relaxed),
+            ts: self.ts.load(Ordering::Relaxed),
         }
     }
 
-    /// 🗑️ Mark the order as cancelled
-    pub fn mark_cancelled(&mut self) {
-        self.status = "CANCELLED".to_string();
-        self.filled = false;
-        self.inflight = false;
-    }
-
-    /// 🚀 Mark as inflight (pending amend/cancel/place)
-    pub fn mark_inflight(&mut self, new_intent: f64) {
-        self.inflight = true;
-        self.intent_price = new_intent;
-        debug!(
-            symbol = %self.symbol,
-            side = %self.side,
-            intent_price = self.intent_price,
-            "Marked inflight"
-        );
-    }
-
-    /// ✅ Clear inflight flag (after confirmation)
-    pub fn clear_inflight(&mut self) {
-        self.inflight = false;
-        debug!(symbol = %self.symbol, side = %self.side, "Cleared inflight");
-    }
-
-    /// 🎯 Set latest intent price (without toggling inflight)
-    pub fn set_intent_price(&mut self, px: f64) {
-        self.intent_price = px;
-    }
-
-    /// ✅ Returns true if this order is completely filled
-    pub fn is_fully_filled(&self) -> bool {
-        self.filled
-    }
-}
-
-#[derive(Default, Debug, Clone)]
-pub struct OrderBook {
-    pub orders: HashMap<String, OrderInfo>, // key = client_order_id
-}
-
-impl OrderBook {
-    /// ➕ Insert a new order (keyed by client_order_id)
-    pub fn insert(&mut self, client_order_id: String, info: OrderInfo) {
-        self.orders.insert(client_order_id, info);
-    }
-
-    /// ❌ Remove an order entirely
-    pub fn remove(&mut self, client_order_id: &str) {
-        self.orders.remove(client_order_id);
-    }
-
-    /// 🚫 Mark an order as cancelled
-    pub fn mark_cancelled(&mut self, client_order_id: &str) {
-        if let Some(order) = self.orders.get_mut(client_order_id) {
-            order.mark_cancelled();
-            info!(
-                symbol = %order.symbol,
-                cid = %client_order_id,
-                "Marked order as CANCELLED"
-            );
-        }
-    }
-
-    /// 🔁 Mark inflight amendment on existing order
-    pub fn set_inflight(&mut self, client_order_id: &str, new_intent: f64) {
-        if let Some(order) = self.orders.get_mut(client_order_id) {
-            order.mark_inflight(new_intent);
-        }
-    }
-
-    /// 🧹 Remove stale IOC orders older than 1s without fills
-    pub fn cleanup_stale_ioc(&mut self) {
-        let before = self.orders.len();
-
-        self.orders.retain(|_, order| {
-            if order.order_type == "IOC" && !order.filled && order.age() > Duration::from_secs(1) {
-                warn!(
-                    cid = %order.client_order_id,
-                    symbol = %order.symbol,
-                    age = order.age().as_secs_f64(),
-                    "Removing stale IOC order (no fill)"
-                );
-                false
-            } else {
-                true
-            }
-        });
-
-        let after = self.orders.len();
-        if before > after {
-            debug!(removed = before - after, "Cleaned up stale IOC orders");
-        }
-    }
-
-    /// 📋 Print all current orders with their status
-    pub fn print(&self) {
-        println!("------ Active Orders ------");
-        for (cid, order) in &self.orders {
-            println!(
-                "{} | {} | {} | {:.4}@{:.2} | filled={:.4}/{:.4} | status={} | inflight={} | intent={:.2} | exch_id={}",
-                cid,
-                order.symbol,
-                order.side,
-                order.qty,
-                order.price,
-                order.filled_qty,
-                order.qty,
-                order.status,
-                order.inflight,
-                order.intent_price,
-                order.id
-            );
-        }
-        println!("---------------------------");
-    }
-
-    /// 🧽 Remove all orders that are either filled or cancelled
-    pub fn cleanup_filled_and_cancelled(&mut self) {
-        let before = self.orders.len();
-
-        self.orders.retain(|_, order| {
-            let keep = !(order.status.eq_ignore_ascii_case("FILLED")
-                || order.status.eq_ignore_ascii_case("CANCELLED"));
-            if !keep {
-                debug!(
-                    cid = %order.client_order_id,
-                    symbol = %order.symbol,
-                    status = %order.status,
-                    "Removing {} order from book",
-                    order.status
-                );
-            }
-            keep
-        });
-
-        let after = self.orders.len();
-        if before > after {
-            info!(
-                removed = before - after,
-                remaining = after,
-                "Cleaned up filled/cancelled orders"
-            );
-        }
-    }
-
-
-}
-
-#[derive(Debug, Deserialize, Clone)]
-pub struct AsterOrderResponse {
-    pub orderId: u64,
-    pub symbol: String,
-    pub status: String,
-    pub clientOrderId: String,
-    pub price: String,
-    pub avgPrice: String,
-    pub origQty: String,
-    pub executedQty: String,
-    pub side: String,
-    pub updateTime: u64,
-}
-
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum OrderStatus {
-    NoOrder,          // no order in the book
-    PendingNew,       // created but not yet acknowledged
-    New,              // confirmed by exchange
-    Live,             // confirmed active
-    PendingCancel,    // cancel sent, waiting for confirmation
-    Canceled,         // confirmed canceled
-    Filled,           // completely filled
-    PartiallyFilled,  // partially filled
-    Other,            // any other status
-}
-
-impl fmt::Display for OrderStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OrderStatus::NoOrder => write!(f, "NoOrder"),
-            OrderStatus::PendingNew => write!(f, "PendingNew"),
-            OrderStatus::New => write!(f, "New"),
-            OrderStatus::Live => write!(f, "Live"),
-            OrderStatus::PendingCancel => write!(f, "PendingCancel"),
-            OrderStatus::Canceled => write!(f, "Canceled"),
-            OrderStatus::Filled => write!(f, "Filled"),
-            OrderStatus::PartiallyFilled => write!(f, "PartiallyFilled"),
-            OrderStatus::Other => write!(f, "Other"),
-        }
+    pub fn print_snapshot(&self) {
+        let t = self.snapshot();
+        println!("📊 [{}] bid {:.2} ({:.4}) / ask {:.2} ({:.4}) | ts {}", t.sym, t.bid, t.bid_sz, t.ask, t.ask_sz, t.ts);
     }
 }
 
@@ -290,4 +66,321 @@ pub struct Tick {
     pub ask: f64,
     pub ask_sz: f64,
     pub ts: u64,
+}
+
+// =========================
+// ⚙️ Order Management
+// =========================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OrderStatus {
+    NoOrder,
+    PendingNew,
+    New,
+    Live,
+    PendingCancel,
+    Canceled,
+    Filled,
+    PartiallyFilled,
+    Other,
+}
+
+impl fmt::Display for OrderStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use OrderStatus::*;
+        write!(
+            f,
+            "{}",
+            match self {
+                NoOrder => "NoOrder",
+                PendingNew => "PendingNew",
+                New => "New",
+                Live => "Live",
+                PendingCancel => "PendingCancel",
+                Canceled => "Canceled",
+                Filled => "Filled",
+                PartiallyFilled => "PartiallyFilled",
+                Other => "Other",
+            }
+        )
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalOrderStatus {
+    Pending = 0,
+    New = 1,
+    Live = 2,
+    PartiallyFilled = 3,
+    Filled = 4,
+    Canceled = 5,
+    Expired = 6,   // ✅ NEW
+    Other = 7,
+}
+
+impl From<u64> for InternalOrderStatus {
+    fn from(v: u64) -> Self {
+        match v {
+            0 => Self::Pending,
+            1 => Self::New,
+            2 => Self::Live,
+            3 => Self::PartiallyFilled,
+            4 => Self::Filled,
+            5 => Self::Canceled,
+            6 => Self::Expired,   // ✅ map 6 → Expired
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<InternalOrderStatus> for &'static str {
+    fn from(s: InternalOrderStatus) -> Self {
+        match s {
+            InternalOrderStatus::Pending          => "PENDING",
+            InternalOrderStatus::New              => "NEW",
+            InternalOrderStatus::Live             => "LIVE",
+            InternalOrderStatus::PartiallyFilled  => "PARTIALLY_FILLED",
+            InternalOrderStatus::Filled           => "FILLED",
+            InternalOrderStatus::Canceled         => "CANCELLED",
+            InternalOrderStatus::Expired          => "EXPIRED", // ✅ NEW
+            InternalOrderStatus::Other            => "OTHER",
+        }
+    }
+}
+
+
+#[derive(Debug, Clone)]
+pub struct OrderSnapshot {
+    pub id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub price: f64,
+    pub qty: f64,
+    pub filled_qty: f64,
+    pub created_at: Instant,
+    pub inflight: bool,
+    pub status: String,
+    pub order_type: String,
+    pub intent_price: f64,
+}
+
+#[derive(Debug)]
+pub struct OrderInfo {
+    pub id: String,
+    pub client_order_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    pub created_at: Instant,
+
+    pub price: AtomicF64,
+    pub qty: AtomicF64,
+    pub filled_qty: AtomicF64,
+    pub inflight: AtomicBool,
+    pub intent_price: AtomicF64,
+    pub status: AtomicU64,
+}
+
+impl OrderInfo {
+    pub fn new(client_order_id: &str, symbol: &str, side: &str, price: f64, qty: f64, order_type: &str) -> Self {
+        Self {
+            id: String::new(),
+            client_order_id: client_order_id.to_string(),
+            symbol: symbol.to_string(),
+            side: side.to_string(),
+            order_type: order_type.to_string(),
+            created_at: Instant::now(),
+            price: AtomicF64::new(price),
+            qty: AtomicF64::new(qty),
+            filled_qty: AtomicF64::new(0.0),
+            inflight: AtomicBool::new(false),
+            intent_price: AtomicF64::new(price),
+            status: AtomicU64::new(InternalOrderStatus::Pending as u64),
+        }
+    }
+
+    pub fn mark_inflight(&self, new_intent: f64) {
+        self.intent_price.store(new_intent, Ordering::Relaxed);
+        self.inflight.store(true, Ordering::Relaxed);
+        debug!(symbol = %self.symbol, side = %self.side, intent_price = new_intent, "Marked inflight");
+    }
+
+    pub fn clear_inflight(&self) {
+        self.inflight.store(false, Ordering::Relaxed);
+        debug!(symbol = %self.symbol, side = %self.side, "Cleared inflight");
+    }
+
+    pub fn update_fill(&self, fill: f64) {
+        let new_filled = self.filled_qty.load(Ordering::Relaxed) + fill;
+        let qty = self.qty.load(Ordering::Relaxed);
+        self.filled_qty.store(new_filled.min(qty), Ordering::Relaxed);
+
+        let new_status = if new_filled >= qty {
+            InternalOrderStatus::Filled
+        } else if new_filled > 0.0 {
+            InternalOrderStatus::PartiallyFilled
+        } else {
+            InternalOrderStatus::New
+        };
+        self.status.store(new_status as u64, Ordering::Relaxed);
+    }
+
+    pub fn set_status(&self, s: InternalOrderStatus) {
+        self.status.store(s as u64, Ordering::Relaxed);
+    }
+
+    pub fn update_price(&self, px: f64) {
+        self.price.store(px, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> OrderSnapshot {
+        let st = InternalOrderStatus::from(self.status.load(Ordering::Relaxed));
+        OrderSnapshot {
+            id: self.id.clone(),
+            client_order_id: self.client_order_id.clone(),
+            symbol: self.symbol.clone(),
+            side: self.side.clone(),
+            price: self.price.load(Ordering::Relaxed),
+            qty: self.qty.load(Ordering::Relaxed),
+            filled_qty: self.filled_qty.load(Ordering::Relaxed),
+            created_at: self.created_at,
+            inflight: self.inflight.load(Ordering::Relaxed),
+            status: <&'static str>::from(st).to_string(),
+            order_type: self.order_type.clone(),
+            intent_price: self.intent_price.load(Ordering::Relaxed),
+        }
+    }
+}
+
+
+// ✅ Trait implementation goes OUTSIDE this block
+impl Default for OrderInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            client_order_id: String::new(),
+            symbol: String::new(),
+            side: String::new(),
+            order_type: "LIMIT".into(),
+            created_at: std::time::Instant::now(),
+            price: atomic_float::AtomicF64::new(0.0),
+            qty: atomic_float::AtomicF64::new(0.0),
+            filled_qty: atomic_float::AtomicF64::new(0.0),
+            inflight: std::sync::atomic::AtomicBool::new(false),
+            intent_price: atomic_float::AtomicF64::new(0.0),
+            status: std::sync::atomic::AtomicU64::new(InternalOrderStatus::Pending as u64),
+        }
+    }
+}
+
+// =========================
+// 📖 OrderBook
+// =========================
+pub struct OrderBook {
+    pub orders: DashMap<String, Arc<OrderInfo>>,
+}
+
+impl OrderBook {
+    pub fn new() -> Self {
+        Self { orders: DashMap::new() }
+    }
+
+    pub fn insert(&self, info: Arc<OrderInfo>) {
+        self.orders.insert(info.client_order_id.clone(), info);
+    }
+
+    pub fn remove(&self, client_order_id: &str) {
+        self.orders.remove(client_order_id);
+    }
+
+    pub fn mark_cancelled(&self, client_order_id: &str) {
+        if let Some(mut o) = self.orders.get_mut(client_order_id) {
+            o.set_status(InternalOrderStatus::Canceled);
+            o.clear_inflight();
+            info!(symbol = %o.symbol, cid = %client_order_id, "Marked order as CANCELLED");
+        }
+    }
+
+    pub fn cleanup_stale_ioc(&self) {
+        let before = self.orders.len();
+        let mut removed = 0usize;
+
+        let to_remove: Vec<String> = self.orders.iter()
+            .filter_map(|o| {
+                if o.order_type == "IOC" {
+                    let snap = o.snapshot();
+                    let stale = !snap.filled_qty.gt(&0.0) && snap.created_at.elapsed() > Duration::from_secs(1);
+                    if stale {
+                        warn!(cid = %snap.client_order_id, symbol = %snap.symbol, "Removing stale IOC order (no fill)");
+                        return Some(snap.client_order_id);
+                    }
+                }
+                None
+            })
+            .collect();
+
+        for cid in to_remove {
+            if self.orders.remove(&cid).is_some() {
+                removed += 1;
+            }
+        }
+
+        if removed > 0 {
+            debug!(removed, before, after = before - removed, "Cleaned up stale IOC orders");
+        }
+    }
+
+    pub fn cleanup_filled_and_cancelled(&self) {
+        let before = self.orders.len();
+    
+        // Collect IDs of orders we should remove
+        let to_remove: Vec<String> = self.orders.iter()
+            .filter_map(|o| {
+                let st = InternalOrderStatus::from(o.status.load(Ordering::Relaxed));
+                match st {
+                    InternalOrderStatus::Filled
+                    | InternalOrderStatus::Canceled
+                    | InternalOrderStatus::Expired => Some(o.client_order_id.clone()), // ✅ include expired
+                    _ => None,
+                }
+            })
+            .collect();
+    
+        // Remove them and log
+        for cid in to_remove {
+            if let Some((_, o)) = self.orders.remove(&cid) {
+                let snap = o.snapshot();
+                debug!(
+                    cid = %snap.client_order_id,
+                    symbol = %snap.symbol,
+                    status = %snap.status,
+                    "🧹 Removing {} order from book (cleanup)",
+                    snap.status
+                );
+            }
+        }
+    
+        // Summary log
+        let after = self.orders.len();
+        if before > after {
+            info!(
+                removed = before - after,
+                remaining = after,
+                "✅ Cleaned up filled, cancelled, or expired orders"
+            );
+        }
+    }
+
+    pub fn print(&self) {
+        println!("------ Active Orders ------");
+        for o in self.orders.iter() {
+            let s = o.snapshot();
+            println!(
+                "{} | {} | {} | {:.4}@{:.2} | filled={:.4}/{:.4} | status={} | inflight={} | intent={:.2} | exch_id={}",
+                s.client_order_id, s.symbol, s.side, s.qty, s.price, s.filled_qty, s.qty,
+                s.status, s.inflight, s.intent_price, s.id
+            );
+        }
+        println!("---------------------------");
+    }
 }

@@ -4,5 +4,5 @@ pub mod init;
 pub mod exchanges;
 pub mod domain;
 pub mod prediction;
-pub mod strategy;
+pub mod strategies;
 pub mod globals;

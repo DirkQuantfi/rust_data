@@ -14,7 +14,6 @@ use ort::{tensor::Shape, session::Session, value::Tensor};
 use chrono::Utc;
 use dashmap::DashMap;
 use lazy_static::lazy_static;
-use crate::strategy::update_orders;
 use futures_util::TryStreamExt;
 use tokio::sync::watch;
 use core_affinity;
@@ -23,7 +22,7 @@ use core_affinity::CoreId;
 use tokio::time::Duration;
 use tokio::time::timeout;
 
-use crate::structures::{AtomicPriceState, AtomicFeatures, Strategy, OrderBook, AtomicTheo};
+use crate::structures::{AtomicPriceState, AtomicFeatures, AtomicStrategy, OrderBook, AtomicTheo};
 
 
 // ----------------------------------------------
@@ -73,7 +72,7 @@ pub fn spawn_bookticker_with_drain(
                         // Drain all pending messages quickly
                         loop {
                             let msg = tokio::time::timeout(
-                                std::time::Duration::from_nanos(1000),
+                                std::time::Duration::from_nanos(2000),
                                 read.next()
                             )
                             .await;
@@ -126,8 +125,6 @@ pub fn spawn_bookticker_with_drain(
     });
 }
 
-
-
 // ----------------------------------------------
 //  BOOKTICKER HANDLER
 // ----------------------------------------------
@@ -139,7 +136,7 @@ pub async fn handle_bookticker_msg_atomic(
     perp_state: Arc<AtomicPriceState>,
 ) {
     // Parse the incoming message
-    if let Some((sym, bid_px, bid_sz, ask_px, ask_sz, ts)) = parse_binance_fut(text) {
+    if let Some((_, bid_px, bid_sz, ask_px, ask_sz, ts)) = parse_binance_fut(text) {
         // Atomic update
         perp_state.update(bid_px, bid_sz, ask_px, ask_sz, ts);
     }
@@ -168,8 +165,6 @@ pub struct BinanceFutBookTicker {
     pub event_time: u64,
 }
 
-
-
 pub fn parse_binance_fut(text: &str) -> Option<(String, f64, f64, f64, f64, u64)> {
     let t: BinanceFutBookTicker = serde_json::from_str(text).ok()?;
     Some((
@@ -180,27 +175,6 @@ pub fn parse_binance_fut(text: &str) -> Option<(String, f64, f64, f64, f64, u64)
         t.ask_sz.parse().ok()?,
         t.event_time,
     ))
-}
-
-// ----------------------------------------------
-//  UTILS
-// ----------------------------------------------
-
-pub async fn calculate_open_orders_amount(orders: Arc<Mutex<OrderBook>>) -> (f64, f64) {
-    let orders = orders.lock().await;
-    let mut buy_total = 0.0;
-    let mut sell_total = 0.0;
-
-    for (_id, order) in orders.orders.iter() {
-        let size = order.qty;
-        match order.side.to_uppercase().as_str() {
-            "BUY" => buy_total += size,
-            "SELL" => sell_total += size,
-            _ => (),
-        }
-    }
-
-    (buy_total, sell_total)
 }
 
 

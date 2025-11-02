@@ -79,10 +79,10 @@ pub async fn spawn_bitvavo_feed_atomic(
                                     // ✅ Atomic update, lock-free
                                     state.update(bid_px, bid_sz, ask_px, ask_sz, ts);
 
-                                    //println!(
-                                    //    "📊 {} | bid {:.2} ({:.4}) / ask {:.2} ({:.4})",
-                                    //    market, bid_px, bid_sz, ask_px, ask_sz
-                                    //);
+                                    println!(
+                                        "📊 {} | bid {:.2} ({:.4}) / ask {:.2} ({:.4})",
+                                        market, bid_px, bid_sz, ask_px, ask_sz
+                                    );
                                 }
                             }
                         }

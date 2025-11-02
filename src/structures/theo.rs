@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 
 
+
 #[derive(Debug, Default)]
 pub struct AtomicTheo {
     pub fair_value: Arc<AtomicF64>,
@@ -13,6 +14,7 @@ pub struct AtomicTheo {
     pub timestamp: Arc<AtomicU64>,
     pub position: Arc<AtomicF64>,
     pub skew_per_sz: Arc<AtomicF64>,
+    pub size: Arc<AtomicF64>,
 }
 
 impl AtomicTheo {
@@ -25,10 +27,11 @@ impl AtomicTheo {
             timestamp: Arc::new(AtomicU64::new(0)),
             position: Arc::new(AtomicF64::new(0.0)),
             skew_per_sz: Arc::new(AtomicF64::new(0.0)),
-          
+            size: Arc::new(AtomicF64::new(0.0)),
         }
     }
 
+    
     /// Atomically update key theoretical values
     #[inline(always)]
     pub fn update(&self, fair: f64, mid: f64, prediction: f64) {
@@ -42,6 +45,18 @@ impl AtomicTheo {
             .as_micros() as u64;
         self.timestamp.store(now, Ordering::Relaxed);
     }
+
+    #[inline(always)]
+    pub fn update_prediction(&self, prediction: f64) {
+        self.prediction.store(prediction, Ordering::Relaxed);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        self.timestamp.store(now, Ordering::Relaxed);
+    }
+
 
     /// Return a snapshot of current values atomically
     #[inline(always)]

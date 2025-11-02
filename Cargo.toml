@@ -12,7 +12,8 @@ path = "src/main.rs"
 anyhow = "1.0"
 futures = "0.3"
 futures-util = "0.3"
-tokio = { version = "1.38", features = ["full"] }
+tokio = { version = "1", features = ["full"] }
+
 
 # === WebSocket + Networking ==============================================
 tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
@@ -25,6 +26,7 @@ sha2 = "0.10"
 base64 = "0.21"
 tokio-native-tls = "0.3"
 native-tls = "0.2"
+
 
 
 # === Serialization =======================================================

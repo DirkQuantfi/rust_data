@@ -5,11 +5,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+
+
 use chrono::Local;
 use core_affinity::CoreId;
 use futures_util::stream::StreamExt;
 use serde::Deserialize;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+use std::sync::atomic::Ordering;
 
 use onnxruntime::{
     environment::Environment,
@@ -19,7 +22,15 @@ use onnxruntime::{
     ndarray::Array,
 };
 
+//use crate::strategy::update_orders;
+use crate::strategies::dimer::dimer_strategy;
+use crate::strategies::taker::taker_strategy;
+use crate::strategies::quoter::update_orders;
+
 use crate::structures::{AtomicFeatures, AtomicPriceState, AtomicTheo};
+use crate::structures::AtomicStrategy;
+use crate::structures::OrderBook;
+
 
 // ==============================
 // Timestamp helpers
@@ -140,32 +151,18 @@ pub fn spawn_trades_loop(
                     let (_write, mut read) = ws_stream.split();
 
                     loop {
-                        match tokio::time::timeout(Duration::from_nanos(1000), read.next()).await {
+                        match tokio::time::timeout(Duration::from_nanos(100), read.next()).await {
                             Ok(Some(Ok(WsMessage::Text(text)))) => {
                                 let t_recv_us = ts_now_us();
                                 let rel_us = t_recv_us.saturating_sub(start_us);
 
-                                println!(
-                                    "📥 [{}][{}][+{:06}µs] Raw: {}",
-                                    ts_wallclock(),
-                                    full_sym,
-                                    rel_us,
-                                    text
-                                );
+                                //println!("📥 [{}][{}][+{:06}µs] Raw: {}", ts_wallclock(), full_sym, rel_us, text);
 
                                 if let Some((sym_msg, price, qty, side, ts_exch)) =
                                     parse_binance_trade(&text)
                                 {
-                                    println!(
-                                        "💹 [{}][{}][+{:06}µs] Trade p:{:.2} q:{:.3} s:{} exch_t:{}",
-                                        ts_wallclock(),
-                                        sym_msg,
-                                        rel_us,
-                                        price,
-                                        qty,
-                                        side,
-                                        ts_exch
-                                    );
+                                    //println!("💹 [{}][{}][+{:06}µs] Trade p:{:.2} q:{:.3} s:{} exch_t:{}", ts_wallclock(), sym_msg, rel_us, price, qty, side, ts_exch);
+
 
                                     // ✅ Safe feature update
                                     features.update_after_trade_atomic(
@@ -259,21 +256,27 @@ pub fn spawn_trades_loop(
         });
     });
 }
-// ==============================
-// Inference loop (drain → run → log)
-// ==============================
+
+
+/// 🧮 Inference + order control loop
 pub fn spawn_inference_loop(
-    symbol: String,              // e.g. "ETH"
+    symbol: String,                       // e.g. "ETH"
     infer_core: CoreId,
     rx: mpsc::Receiver<InferMsg>,
+    theo: Arc<AtomicTheo>,                // ✅ shared atomic theo
+    strategy: Arc<AtomicStrategy>,        // ✅ atomic strategy
+    orders: Arc<OrderBook>,               // ✅ shared atomic orderbook
+    perp_state: Arc<AtomicPriceState>,    // ✅ live market price state
+    fx_state: Arc<AtomicPriceState>,
+    bv_state: Arc<AtomicPriceState>,      // ✅ Bitvavo market state
 ) {
     thread::spawn(move || {
         core_affinity::set_for_current(infer_core);
 
         let start_us = ts_now_us();
-       
-        // ONNX setup for this symbol (ETHUSDT)
         let sym_upper = symbol.to_uppercase();
+
+        // Load ONNX model for this symbol
         let model_path = format!("models/lgbm_perp_{}USDT_TRADES.onnx", sym_upper);
         let model_path_static: &'static str = Box::leak(model_path.into_boxed_str());
         let environment: &'static Environment = Box::leak(Box::new(
@@ -287,21 +290,23 @@ pub fn spawn_inference_loop(
             .with_model_from_file(model_path_static)
             .unwrap_or_else(|_| panic!("❌ Failed to load model file: {}", model_path_static));
 
-        // Receive → drain → run
+        // Inference loop
         while let Ok(first) = rx.recv() {
+            // Drain → keep only newest
             let mut latest = first;
             while let Ok(next) = rx.try_recv() {
-                latest = next; // keep only newest
+                latest = next;
             }
 
             let InferMsg { sym, feat, recv_us } = latest;
 
+            // 🧠 Run inference
             let t0 = Instant::now();
             let input = Array::from_shape_vec((1, feat.len()), feat)
                 .expect("❌ ndarray build failed");
-            let outputs: Vec<OrtOwnedTensor<f32, _>> =
+            let preds: Vec<OrtOwnedTensor<f32, _>> =
                 session.run(vec![input]).expect("❌ ONNX inference failed");
-            let out = outputs[0]
+            let pred = preds[0]
                 .as_slice()
                 .expect("❌ output slice")
                 .first()
@@ -309,45 +314,62 @@ pub fn spawn_inference_loop(
                 .unwrap_or(0.0) as f64;
             let infer_ms = t0.elapsed().as_micros() as f64 / 1000.0;
 
+            // Timing
             let done_us = ts_now_us();
             let end2end_us = done_us.saturating_sub(recv_us);
             let rel_us = done_us.saturating_sub(start_us);
 
-            println!(
-                "🧮 [{}][{}][+{:06}µs] Pred {:.6} | took {:.3} ms | end2end {}µs",
-                ts_wallclock(),
-                sym,
-                rel_us,
-                out,
-                infer_ms,
-                end2end_us
+            // Update theo prediction
+            theo.update_prediction(pred);
+
+            // Pull live mid-price from perpetual & FX
+            let mid_perp = perp_state.mid();
+            let mid_fx = fx_state.mid();
+            let mid = mid_perp / mid_fx;
+
+            // Pull tick size from strategy
+            let tick_size = 0.01;
+
+            /// Call taker (IOC) strategy (atomic)
+            update_orders(
+                &symbol,
+                mid,
+                pred,
+                bv_state.clone(),
+                orders.clone(),
+                theo.clone(),
+                strategy.clone(),
+                tick_size,
             );
+            
+
+            println!("🧮 [{}][{}][+{:06}µs] Pred {:.6} | took {:.3} ms | end2end {}µs | mid {:.2}", ts_wallclock(), sym, rel_us, pred, infer_ms, end2end_us, mid);
+
         }
 
         eprintln!("⚠️ [{}][{}USDT] Inference receiver closed", ts_wallclock(), sym_upper);
     });
 }
 
-// ==============================
-// Small wrapper to start both
-// ==============================
+/// 🧩 Wrapper: spawns both the Binance WebSocket (trades loop)
+/// and the inference thread pinned to separate CPU cores.
 pub fn spawn_binance_futures_trade_ws_pinned(
-    symbol: String,                          // "ETH"
-    perp_state: Arc<AtomicPriceState>,
-    _fx_state: Arc<AtomicPriceState>,        // kept for signature compatibility
-    _bv_state: Arc<AtomicPriceState>,        // kept for signature compatibility
+    symbol: String,                        // e.g. "ETH"
+    perp_state: Arc<AtomicPriceState>,     // market price state
+    fx_state: Arc<AtomicPriceState>,       // FX conversion
+    bv_state: Arc<AtomicPriceState>,       // Bitvavo market tick
     spans: Vec<usize>,
-    _theo: Arc<AtomicTheo>,                  // kept for signature compatibility
-    _core: CoreId,                           // not used; we auto-pick cores[0]/cores[1]
+    theo: Arc<AtomicTheo>,                 // shared theo
+    strategy: Arc<AtomicStrategy>,         // ✅ shared atomic strategy
+    orders: Arc<OrderBook>,                // shared atomic orderbook
 ) {
     let cores = core_affinity::get_core_ids().expect("Failed to get core IDs");
-   
     let ws_core = cores[1];
     let infer_core = cores[0];
 
     let (tx, rx) = mpsc::channel::<InferMsg>();
 
-    // WS/features thread
+    // Spawn WS → feature generator
     spawn_trades_loop(
         symbol.clone(),
         perp_state.clone(),
@@ -356,12 +378,17 @@ pub fn spawn_binance_futures_trade_ws_pinned(
         tx,
     );
 
-    // Inference thread
+    // Inference + order management
     spawn_inference_loop(
         symbol.clone(),
         infer_core,
         rx,
+        theo.clone(),
+        strategy.clone(),
+        orders.clone(),
+        perp_state.clone(),
+        fx_state.clone(),
+        bv_state.clone(),
     );
 }
-
 

@@ -32,6 +32,15 @@ impl AtomicPriceState {
         )
     }
 
+    /// 🖨️ Print current bid/ask snapshot in a clean format
+    pub fn print_snapshot(&self) {
+        let (bid_px, bid_sz, ask_px, ask_sz, ts) = self.snapshot();
+        println!(
+            "📊 Snapshot → bid {:.2} ({:.4}) / ask {:.2} ({:.4}) | ts {}",
+            bid_px, bid_sz, ask_px, ask_sz, ts
+        );
+    }
+
     /// 🟢 Convenience getters
     pub fn bid(&self) -> f64 {
         self.bid_px.load(Ordering::Relaxed)
