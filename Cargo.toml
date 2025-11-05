@@ -15,8 +15,10 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 
 
+
 # === WebSocket + Networking ==============================================
-tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = "0.20"
+tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
 tokio-socks = "0.5"
 reqwest = { version = "0.12", features = ["socks", "json", "rustls-tls"] }
 url = "2"
@@ -69,3 +71,4 @@ ethers = "2.0.14"
 alloy = "1.0.23"
 atomic_float = "1.1.0"
 watch = "0.2.3"
+

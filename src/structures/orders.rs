@@ -2,11 +2,14 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap; // still useful for some utility use-cases
+use std::collections::HashMap;
 use tracing::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use dashmap::DashMap;
 use atomic_float::AtomicF64;
+
+use crate::exchanges::bitvavo::BITVAVO_CLIENT;
+use crate::utils::RUNTIME;
 
 // =========================
 // 🧠 Lock-free Market Tick
@@ -54,7 +57,10 @@ impl TickState {
 
     pub fn print_snapshot(&self) {
         let t = self.snapshot();
-        println!("📊 [{}] bid {:.2} ({:.4}) / ask {:.2} ({:.4}) | ts {}", t.sym, t.bid, t.bid_sz, t.ask, t.ask_sz, t.ts);
+        println!(
+            "📊 [{}] bid {:.2} ({:.4}) / ask {:.2} ({:.4}) | ts {}",
+            t.sym, t.bid, t.bid_sz, t.ask, t.ask_sz, t.ts
+        );
     }
 }
 
@@ -83,6 +89,7 @@ pub enum OrderStatus {
     Filled,
     PartiallyFilled,
     Other,
+    Lost,
 }
 
 impl fmt::Display for OrderStatus {
@@ -101,33 +108,39 @@ impl fmt::Display for OrderStatus {
                 Filled => "Filled",
                 PartiallyFilled => "PartiallyFilled",
                 Other => "Other",
+                Lost => "Lost", // ✅ added
             }
         )
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalOrderStatus {
-    Pending = 0,
-    New = 1,
+    New = 0,
+    Pending = 1,
     Live = 2,
     PartiallyFilled = 3,
     Filled = 4,
     Canceled = 5,
-    Expired = 6,   // ✅ NEW
+    Expired = 6,
     Other = 7,
+    Lost = 8,
 }
 
-impl From<u64> for InternalOrderStatus {
-    fn from(v: u64) -> Self {
-        match v {
-            0 => Self::Pending,
-            1 => Self::New,
-            2 => Self::Live,
-            3 => Self::PartiallyFilled,
-            4 => Self::Filled,
-            5 => Self::Canceled,
-            6 => Self::Expired,   // ✅ map 6 → Expired
-            _ => Self::Other,
+impl InternalOrderStatus {
+    #[inline]
+    pub fn from_u64(val: u64) -> Self {
+        match val {
+            0 => InternalOrderStatus::New,
+            1 => InternalOrderStatus::Pending,
+            2 => InternalOrderStatus::Live,
+            3 => InternalOrderStatus::PartiallyFilled,
+            4 => InternalOrderStatus::Filled,
+            5 => InternalOrderStatus::Canceled,
+            6 => InternalOrderStatus::Expired,
+            7 => InternalOrderStatus::Other,
+            8 => InternalOrderStatus::Lost,
+            _ => InternalOrderStatus::Other,
         }
     }
 }
@@ -141,12 +154,12 @@ impl From<InternalOrderStatus> for &'static str {
             InternalOrderStatus::PartiallyFilled  => "PARTIALLY_FILLED",
             InternalOrderStatus::Filled           => "FILLED",
             InternalOrderStatus::Canceled         => "CANCELLED",
-            InternalOrderStatus::Expired          => "EXPIRED", // ✅ NEW
+            InternalOrderStatus::Expired          => "EXPIRED",
             InternalOrderStatus::Other            => "OTHER",
+            InternalOrderStatus::Lost             => "LOST", // ✅ added
         }
     }
 }
-
 
 #[derive(Debug, Clone)]
 pub struct OrderSnapshot {
@@ -234,7 +247,7 @@ impl OrderInfo {
     }
 
     pub fn snapshot(&self) -> OrderSnapshot {
-        let st = InternalOrderStatus::from(self.status.load(Ordering::Relaxed));
+        let st = InternalOrderStatus::from_u64(self.status.load(Ordering::Relaxed));
         OrderSnapshot {
             id: self.id.clone(),
             client_order_id: self.client_order_id.clone(),
@@ -252,8 +265,6 @@ impl OrderInfo {
     }
 }
 
-
-// ✅ Trait implementation goes OUTSIDE this block
 impl Default for OrderInfo {
     fn default() -> Self {
         Self {
@@ -294,7 +305,7 @@ impl OrderBook {
     }
 
     pub fn mark_cancelled(&self, client_order_id: &str) {
-        if let Some(mut o) = self.orders.get_mut(client_order_id) {
+        if let Some(o) = self.orders.get_mut(client_order_id) { // ✅ removed unnecessary mut
             o.set_status(InternalOrderStatus::Canceled);
             o.clear_inflight();
             info!(symbol = %o.symbol, cid = %client_order_id, "Marked order as CANCELLED");
@@ -332,21 +343,19 @@ impl OrderBook {
 
     pub fn cleanup_filled_and_cancelled(&self) {
         let before = self.orders.len();
-    
-        // Collect IDs of orders we should remove
+
         let to_remove: Vec<String> = self.orders.iter()
             .filter_map(|o| {
-                let st = InternalOrderStatus::from(o.status.load(Ordering::Relaxed));
+                let st = InternalOrderStatus::from_u64(o.status.load(Ordering::Relaxed));
                 match st {
                     InternalOrderStatus::Filled
                     | InternalOrderStatus::Canceled
-                    | InternalOrderStatus::Expired => Some(o.client_order_id.clone()), // ✅ include expired
+                    | InternalOrderStatus::Expired => Some(o.client_order_id.clone()),
                     _ => None,
                 }
             })
             .collect();
-    
-        // Remove them and log
+
         for cid in to_remove {
             if let Some((_, o)) = self.orders.remove(&cid) {
                 let snap = o.snapshot();
@@ -359,8 +368,7 @@ impl OrderBook {
                 );
             }
         }
-    
-        // Summary log
+
         let after = self.orders.len();
         if before > after {
             info!(
@@ -368,6 +376,68 @@ impl OrderBook {
                 remaining = after,
                 "✅ Cleaned up filled, cancelled, or expired orders"
             );
+        }
+    }
+
+    pub fn cancel_if_excessive_orders(&self) {
+        const VERBOSE_LOGGING: bool = true;
+
+        let active_orders: Vec<String> = self.orders.iter()
+            .filter(|entry| {
+                let o = entry.value();
+                matches!(
+                    InternalOrderStatus::from_u64(o.status.load(Ordering::Relaxed)),
+                    InternalOrderStatus::New
+                        | InternalOrderStatus::Live
+                        | InternalOrderStatus::Pending
+                        | InternalOrderStatus::PartiallyFilled
+                )
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        let count = active_orders.len();
+        if count <= 2 {
+            if VERBOSE_LOGGING {
+                println!("✅ Active orders within safe limit ({})", count);
+            }
+            return;
+        }
+
+        if VERBOSE_LOGGING {
+            println!("🚨 Too many active orders ({}) — cancelling all!", count);
+        }
+
+        if let Some(global_client) = BITVAVO_CLIENT.get() {
+            let client = global_client.clone();
+            let market_orders: Vec<String> = active_orders.clone();
+
+            for cid in market_orders {
+                if let Some(entry) = self.orders.get(&cid) {
+                    entry.value().status.store(InternalOrderStatus::Canceled as u64, Ordering::Relaxed);
+                }
+
+                let client_clone = client.clone();
+                let cid_clone = cid.clone();
+
+                RUNTIME.block_on(async move {
+                    let mut c = client_clone.lock().await;
+                    match c.cancel_order("ALL", &cid_clone).await {
+                        Ok(_) => {
+                            if VERBOSE_LOGGING {
+                                println!("🛑 Cancelled order {}", cid_clone);
+                            }
+                        }
+                        Err(e) => {
+                            if VERBOSE_LOGGING {
+                                println!("❌ Failed to cancel {}: {:?}", cid_clone, e);
+                            }
+                        }
+                    }
+                });
+            }
+        } else if VERBOSE_LOGGING {
+            println!("⚠️ BITVAVO_CLIENT not initialized — cannot cancel orders");
         }
     }
 

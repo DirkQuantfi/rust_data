@@ -1,42 +1,87 @@
-use std::sync::Arc;
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
-use futures_util::StreamExt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use serde::Deserialize;
+use tungstenite::{connect, Message};
+use url::Url;
 
 use crate::structures::atomic_price::AtomicPriceState;
 
-/// Spawn a Binance Spot WS task for a single symbol using AtomicPriceState
-pub fn spawn_binance_spot_ws_atomic(
-    symbol: String,
-    state: Arc<AtomicPriceState>,
-) {
-    tokio::spawn(async move {
-        let url = format!("wss://stream.binance.com:9443/ws/{}@bookTicker", symbol.to_lowercase());
-        if let Ok((ws_stream, _)) = connect_async(url).await {
-            println!("✅ Connected Spot WS for {}", symbol);
-            let (_write, mut read) = ws_stream.split();
+/// Spawns a **blocking** Binance Spot WebSocket feed for one symbol.
+/// Runs in its own thread and updates `AtomicPriceState` atomically.
+pub fn spawn_binance_spot_sync(symbol: String, state: Arc<AtomicPriceState>) {
+    thread::spawn(move || {
+        loop {
+            let url = format!(
+                "wss://stream.binance.com:9443/ws/{}@bookTicker",
+                symbol.to_lowercase()
+            );
+            println!("🌐 Connecting to Binance Spot WS for {}...", symbol);
 
-            while let Some(msg) = read.next().await {
-                if let Ok(WsMessage::Text(text)) = msg {
-                    // --- parse incoming spot message ---
-                    if let Some((bid_px, bid_sz, ask_px, ask_sz, ts)) = parse_binance_spot_atomic(&text) {
-                        state.update(bid_px, bid_sz, ask_px, ask_sz, ts);
+            match connect(Url::parse(&url).unwrap()) {
+                Ok((mut socket, _response)) => {
+                    println!("✅ Connected to Binance Spot WS for {}", symbol);
 
-                        // Optional: print snapshot
-                        let (b, bs, a, asz, ts) = state.snapshot();
-                        // println!("[Spot] {} bid {:.4} ({:.4}) / ask {:.4} ({:.4}) ts {}", symbol, b, bs, a, asz, ts);
+                    loop {
+                        match socket.read_message() {
+                            Ok(Message::Text(text)) => {
+                                // Optional: print raw message for debugging
+                                // println!("🧾 [Binance RAW] {}", text);
+
+                                if let Some((bid_px, bid_sz, ask_px, ask_sz, ts)) =
+                                    parse_binance_spot_atomic(&text)
+                                {
+                                    state.update(bid_px, bid_sz, ask_px, ask_sz, ts);
+
+                                    // Optional snapshot print
+                                    // let (b, bs, a, asz, ts) = state.snapshot();
+                                    // println!(
+                                    //     "[Spot] {} bid {:.4} ({:.4}) / ask {:.4} ({:.4}) ts {}",
+                                    //     symbol, b, bs, a, asz, ts
+                                    // );
+                                }
+                            }
+
+                            Ok(Message::Ping(payload)) => {
+                                let _ = socket.write_message(Message::Pong(payload));
+                            }
+
+                            Ok(Message::Close(reason)) => {
+                                eprintln!("⚠️ Binance Spot WS closed for {}: {:?}", symbol, reason);
+                                break;
+                            }
+
+                            Err(e) => {
+                                eprintln!("❌ Binance Spot WS error for {}: {}", symbol, e);
+                                break;
+                            }
+
+                            _ => {}
+                        }
                     }
                 }
+
+                Err(e) => {
+                    eprintln!("❌ Binance Spot connection error for {}: {}", symbol, e);
+                }
             }
+
+            eprintln!("🔄 Reconnecting Binance Spot WS for {} in 3s...", symbol);
+            thread::sleep(Duration::from_secs(3));
         }
     });
 }
 
-/// Parse incoming Binance Spot book ticker JSON into AtomicPriceState fields
+/// Parse incoming Binance Spot book ticker JSON into AtomicPriceState fields.
 pub fn parse_binance_spot_atomic(text: &str) -> Option<(f64, f64, f64, f64, u64)> {
     let t: BinanceSpotBookTicker = serde_json::from_str(text).ok()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+
     Some((
         t.bid_px.parse().ok()?,
         t.bid_sz.parse().ok()?,

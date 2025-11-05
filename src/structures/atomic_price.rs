@@ -21,6 +21,20 @@ impl AtomicPriceState {
         self.ts.store(ts, Ordering::Relaxed);
     }
 
+    /// ✅ Update only bid side
+    pub fn update_bid(&self, bid_px: f64, bid_sz: f64, ts: u64) {
+        self.bid_px.store(bid_px, Ordering::Relaxed);
+        self.bid_sz.store(bid_sz, Ordering::Relaxed);
+        self.ts.store(ts, Ordering::Relaxed);
+    }
+
+    /// ✅ Update only ask side
+    pub fn update_ask(&self, ask_px: f64, ask_sz: f64, ts: u64) {
+        self.ask_px.store(ask_px, Ordering::Relaxed);
+        self.ask_sz.store(ask_sz, Ordering::Relaxed);
+        self.ts.store(ts, Ordering::Relaxed);
+    }
+
     /// Snapshot of the current state (lock-free read)
     pub fn snapshot(&self) -> (f64, f64, f64, f64, u64) {
         (

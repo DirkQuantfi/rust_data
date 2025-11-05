@@ -20,11 +20,11 @@ impl AtomicFeatures {
 
     pub fn initialize_features_for_symbol(&self, sym: &str, spans: &[usize]) {
         for &span in spans {
-            let buy_key = format!("ewm_buy_{}_{}", sym, span);
-            let sell_key = format!("ewm_sell_{}_{}", sym, span);
-            let ratio_key = format!("ewm_ratio_{}_{}", sym, span);
-            let vwap_key = format!("ewm_vwap_all_{}_{}", sym, span);
-            let vwap_dis_key = format!("vwap_min_mid_{}_{}", sym, span);
+            let buy_key = format!("ewm_buy_{}_fut_{}", sym, span);
+            let sell_key = format!("ewm_sell_{}_fut_{}", sym, span);
+            let ratio_key = format!("ewm_ratio_{}_fut_{}", sym, span);
+            let vwap_key = format!("ewm_vwap_all_{}_fut_{}", sym, span);
+            let vwap_dis_key = format!("vwap_minus_mid_{}_fut_{}", sym, span);
     
             self.values.entry(buy_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
             self.values.entry(sell_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
@@ -34,10 +34,12 @@ impl AtomicFeatures {
         }
     
         // Book-level static features
-        self.values.entry(format!("bid_amt_{}", sym))
-            .or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
-        self.values.entry(format!("ask_amt_{}", sym))
-            .or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+        self.values.entry(format!("bid_amt_{}_fut", sym)).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+        self.values.entry(format!("ask_amt_{}_fut", sym)).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+
+        // Book-level static features
+        self.values.entry(format!("bid_amt_{}_spot", sym)).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+        self.values.entry(format!("ask_amt_{}_spot", sym)).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
     
     }
 
@@ -72,13 +74,14 @@ impl AtomicFeatures {
     pub fn update_after_trade_atomic(
         &self,
         sym: &str,
-        ps: &Arc<AtomicPriceState>,
+        spot_state: &Arc<AtomicPriceState>,
+        perp_state: &Arc<AtomicPriceState>,
         spans: &[usize],
         price: f64,
         qty: f64,
         side: &str,
     ) {
-        let (bid, bid_amt, ask, ask_amt, _ts) = ps.snapshot();
+        let (bid, bid_amt, ask, ask_amt, _ts) = perp_state.snapshot();
         let mid = if bid > 0.0 && ask > 0.0 { (bid + ask) / 2.0 } else { price };
 
         let (buy_vol, sell_vol) = if side == "buy" { (qty, 0.0) } else { (0.0, qty) };
@@ -86,11 +89,11 @@ impl AtomicFeatures {
         for &span in spans {
             let alpha = 2.0 / (span as f64 + 1.0);
 
-            let buy_key = format!("ewm_buy_{}_{}", sym, span);
-            let sell_key = format!("ewm_sell_{}_{}", sym, span);
-            let ratio_key = format!("ewm_ratio_{}_{}", sym, span);
-            let vwap_key = format!("ewm_vwap_all_{}_{}", sym, span);
-            let vwap_dis_key = format!("vwap_min_mid_{}_{}", sym, span);
+            let buy_key = format!("ewm_buy_{}_fut_{}", sym, span);
+            let sell_key = format!("ewm_sell_{}_fut_{}", sym, span);
+            let ratio_key = format!("ewm_ratio_{}_fut_{}", sym, span);
+            let vwap_key = format!("ewm_vwap_all_{}_fut_{}", sym, span);
+            let vwap_dis_key = format!("vwap_minus_mid_{}_fut_{}", sym, span);
 
             let prev_buy = self.values.get(&buy_key).unwrap().load(Ordering::Relaxed);
             let prev_sell = self.values.get(&sell_key).unwrap().load(Ordering::Relaxed);
@@ -119,8 +122,15 @@ impl AtomicFeatures {
         }
 
         // Book-level atomic updates
-        self.values.get(&format!("bid_amt_{}", sym)).unwrap().store(bid_amt, Ordering::Relaxed);
-        self.values.get(&format!("ask_amt_{}", sym)).unwrap().store(ask_amt, Ordering::Relaxed);
+        self.values.get(&format!("bid_amt_{}_fut", sym)).unwrap().store(bid_amt, Ordering::Relaxed);
+        self.values.get(&format!("ask_amt_{}_fut", sym)).unwrap().store(ask_amt, Ordering::Relaxed);
+
+        let (bid, bid_amt, ask, ask_amt, _ts) = spot_state.snapshot();
+
+        // Book-level atomic updates
+        self.values.get(&format!("bid_amt_{}_spot", sym)).unwrap().store(bid_amt, Ordering::Relaxed);
+        self.values.get(&format!("ask_amt_{}_spot", sym)).unwrap().store(ask_amt, Ordering::Relaxed);
+
     }
 
     /// Snapshot all feature values (for inference)

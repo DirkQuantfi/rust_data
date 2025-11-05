@@ -41,7 +41,7 @@ pub fn taker_strategy(
     let qty = snap.size;
     let bid_offset = snap.bid_offset;
     let sell_offset = snap.sell_offset;
-    let min_signal = 0.00015; // simplified static threshold for now
+    let min_signal = 0.00005; // simplified static threshold for now
 
     let signal_strength = pred.abs();
     if signal_strength < min_signal {
@@ -74,7 +74,7 @@ pub fn taker_strategy(
         let o = e.value();
         if o.side.eq_ignore_ascii_case(side)
             && matches!(
-                InternalOrderStatus::from(o.status.load(Ordering::Relaxed)),
+                InternalOrderStatus::from_u64(o.status.load(Ordering::Relaxed)),
                 InternalOrderStatus::New | InternalOrderStatus::Live | InternalOrderStatus::Pending
             )
         {
@@ -118,7 +118,7 @@ pub fn taker_strategy(
                 Ok(_) => {
                     info!(%sym_s, %side_s, %client_id_clone, "✅ Taker: IOC theo-based order sent");
                     println!(
-                        "🔥 TAKER SENT → {} | {} {:.4} @ {:.3} | pred={:.5} | theo={:.2}",
+                        "🔥 TAKER SENT → {} | {} {} @ {} | pred={:.5} | theo={:.2}",
                         sym_s, side_s, qty_str, price_str, pred, theo_px
                     );
                 }

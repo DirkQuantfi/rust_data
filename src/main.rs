@@ -16,11 +16,11 @@ use rust_lgbm::exchanges::bitvavo::client::{init_bitvavo_client, BV_WS_CLIENT};
 use rust_lgbm::exchanges::bitvavo::market::{spawn_bitvavo_feed_atomic};
 use rust_lgbm::exchanges::binance::perp::trades::spawn_binance_futures_trade_ws_pinned;
 use rust_lgbm::exchanges::binance::perp::{spawn_bookticker_with_drain};
-use rust_lgbm::exchanges::binance::spot::spawn_binance_spot_ws_atomic;
+use rust_lgbm::exchanges::binance::spot::spawn_binance_spot_sync;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    const UL: &str = "ETH";
+    const ul: &str = "ETH";
 
     // === 1️⃣ Load env + setup logging ===
     dotenv().ok();
@@ -31,9 +31,9 @@ async fn main() -> Result<()> {
         .init();
 
     // === 2️⃣ Create shared state BEFORE Bitvavo init ===
-    let strat       = Arc::new(AtomicStrategy::new(UL));
+    let strat       = Arc::new(AtomicStrategy::new(ul));
     let orders      = Arc::new(OrderBook::new());
-    let spans       = vec![3, 30, 300, 3000];
+    let spans       = vec![5,50, 500, 5000];
     let fx_state    = Arc::new(AtomicPriceState::default());
     let bv_state    = Arc::new(AtomicPriceState::default());
     let perp_state  = Arc::new(AtomicPriceState::default());
@@ -42,8 +42,9 @@ async fn main() -> Result<()> {
 
     // === 3️⃣ Define symbols ===
     let fx_symbol   = "EURUSDT".to_string();
-    let bv_UL       = format!("{}-EUR", UL);
-    let bin_symbol  = vec![UL];
+    let bv_symbol       = format!("{}-EUR", ul);
+    let perp_symbol  = vec![ul];
+    let spot_symbol   = format!("{}USDT", ul);
 
 
     // === 3️⃣ Connect to Bitvavo via SOCKS5 proxy ===
@@ -52,14 +53,13 @@ async fn main() -> Result<()> {
     println!("✅ Bitvavo connected & authenticated");
 
     // === 7️⃣ Launch Bitvavo public ticker feed ===
-    println!("🚀 Starting Bitvavo public feed...");
-    spawn_bitvavo_feed_atomic(bv_UL.clone(), bv_state.clone());
-    println!("✅ Bitvavo public feed running");
-
+    spawn_bitvavo_feed_atomic(bv_symbol.clone(), bv_state.clone());
+  
     // === 5️⃣ Launch Binance Spot WS (atomic) ===
-    println!("🚀 Starting Binance Spot WS (atomic) for {}", fx_symbol);
-    spawn_binance_spot_ws_atomic(fx_symbol.clone(), fx_state.clone());
-
+    println!("🚀 Starting Binance Spot WS for {} and {}", fx_symbol,spot_symbol);
+    spawn_binance_spot_sync(fx_symbol.clone(), fx_state.clone());
+    spawn_binance_spot_sync(spot_symbol.clone(), spot_state.clone());
+    
     use core_affinity::CoreId;
 
     let core_bin_book = CoreId { id: 1 };
@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
     
     let core_bin_trades = CoreId { id: 1 }; // pick an available core
 
-    spawn_binance_futures_trade_ws_pinned("ETH".to_string(), perp_state.clone(), fx_state.clone(), bv_state.clone(), spans.clone(), theo.clone(), strat.clone(), orders.clone());
+    spawn_binance_futures_trade_ws_pinned("ETH".to_string(),spot_state.clone(), perp_state.clone(), fx_state.clone(), bv_state.clone(), spans.clone(), theo.clone(), strat.clone(), orders.clone());
 
     // === 6️⃣ Launch Binance Futures WS ===
     println!("🚀 Starting Binance Futures WS...");
@@ -79,22 +79,19 @@ async fn main() -> Result<()> {
   
         tokio::spawn(async move {
             loop {
-
+                spot_state.print_snapshot();
                 perp_state.print_snapshot();
                 bv_state.print_snapshot();
-                mid=bv_state.mid();
+                let mid=bv_state.mid();
                 strat.update_price(mid);
                 fx_state.print_snapshot();
+                
                 orders.print();
+                
                 orders.cleanup_filled_and_cancelled();
+                //orders.cancel_if_excessive_orders();
                 strat.log_trade_stats();
                 tokio::time::sleep(Duration::from_secs(1)).await;
-     
-                // --- 🔥 Clean up filled/cancelled orders ---
-                {
-                    //let mut ob = orders_clone.lock().await;
-                    //ob.cleanup_filled_and_cancelled();
-                }
             }
         });
     }

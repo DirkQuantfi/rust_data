@@ -50,10 +50,12 @@ impl AtomicStrategy {
             min_position: Arc::new(AtomicF64::new(-2.0)),
             max_position: Arc::new(AtomicF64::new(2.0)),
             size: Arc::new(AtomicF64::new(0.0020)),
-            bid_offset: Arc::new(AtomicF64::new(0.00015)),
-            sell_offset: Arc::new(AtomicF64::new(0.00015)),
-            retention: Arc::new(AtomicF64::new(0.00005)),
+
+            bid_offset: Arc::new(AtomicF64::new(0.0001)),
+            sell_offset: Arc::new(AtomicF64::new(0.0001)),
+            retention: Arc::new(AtomicF64::new(0.000025)),
             skew_per_sz: Arc::new(AtomicF64::new(0.000025)),
+
 
             buy_trade_count: Arc::new(AtomicF64::new(0.0)),
             avg_buy_price: Arc::new(AtomicF64::new(0.0)),
@@ -63,7 +65,7 @@ impl AtomicStrategy {
             pnl: Arc::new(AtomicF64::new(0.0)),
 
             pos: Arc::new(AtomicF64::new(0.0)),
-            desired_position: Arc::new(AtomicF64::new(0.04)),
+            desired_position: Arc::new(AtomicF64::new(0.0)),
             current_position: Arc::new(AtomicF64::new(0.0)),
             pos_skew: Arc::new(AtomicF64::new(0.0)),
             theo_bid: Arc::new(AtomicF64::new(0.0)),
@@ -213,7 +215,6 @@ pub struct StrategySnapshotII {
 }
 
 
-
 /// A lightweight read-only struct with the values needed for computations.
 #[derive(Clone, Copy, Debug)]
 pub struct StrategySnapshot {
@@ -225,8 +226,6 @@ pub struct StrategySnapshot {
     pub retention: f64,
     pub desired_position: f64,
 }
-
-
 
 
 impl StrategySnapshot {

@@ -25,7 +25,7 @@ use onnxruntime::{
 //use crate::strategy::update_orders;
 use crate::strategies::dimer::dimer_strategy;
 use crate::strategies::taker::taker_strategy;
-use crate::strategies::quoter::update_orders;
+use crate::strategies::quoter::quote_strategy;
 
 use crate::structures::{AtomicFeatures, AtomicPriceState, AtomicTheo};
 use crate::structures::AtomicStrategy;
@@ -90,6 +90,7 @@ pub fn parse_binance_trade(text: &str) -> Option<(String, f64, f64, String, u64)
 // ==============================
 pub fn spawn_trades_loop( 
     symbol: String,                         // e.g. "ETH"
+    spot_state: Arc<AtomicPriceState>,
     perp_state: Arc<AtomicPriceState>,
     spans: Vec<usize>,
     ws_core: CoreId,
@@ -106,6 +107,7 @@ pub fn spawn_trades_loop(
             .unwrap();
 
         rt.block_on(async move {
+            let sym_lower = symbol.to_lowercase();   // "eth"
             let sym_upper = symbol.to_uppercase();   // "ETH"
             let full_sym = format!("{}USDT", sym_upper); // "ETHUSDT"
 
@@ -115,7 +117,7 @@ pub fn spawn_trades_loop(
             );
 
             // --- Load feature list ---
-            let feature_path = format!("models/lgbm_perp_{}USDT_TRADES_features.json", sym_upper);
+            let feature_path = format!("models/lgbm_eth_spot_trades_features.json");
             let feature_json = fs::read_to_string(&feature_path)
                 .unwrap_or_else(|_| panic!("❌ Missing feature list: {}", feature_path));
             let feature_names: Vec<String> =
@@ -123,11 +125,11 @@ pub fn spawn_trades_loop(
 
             // --- Initialize features ---
             let features = Arc::new(AtomicFeatures::default());
-            features.initialize_features_for_symbol(&sym_upper, &spans);
+            features.initialize_features_for_symbol(&sym_lower, &spans);
             println!(
                 "✅ [{}][{}] Features initialized ({} names)",
                 ts_wallclock(),
-                sym_upper,
+                sym_lower,
                 feature_names.len()
             );
 
@@ -166,7 +168,8 @@ pub fn spawn_trades_loop(
 
                                     // ✅ Safe feature update
                                     features.update_after_trade_atomic(
-                                        &symbol, // use pre-initialized full symbol
+                                        &sym_lower, // use pre-initialized full symbol
+                                        &spot_state,
                                         &perp_state,
                                         &spans,
                                         price,
@@ -175,37 +178,18 @@ pub fn spawn_trades_loop(
                                     );
 
                                     features.fill_feature_buffer(&feature_names, &mut feat_buffer);
+                                    
 
-                                    if feat_buffer.iter().all(|&v| v == 0.0) {
-                                        eprintln!(
-                                            "⚠️ [{}][{}] feature buffer all zeros (no update yet?)",
-                                            ts_wallclock(),
-                                            sym_msg
-                                        );
-                                    
-                                        // --- Print the live internal state from AtomicFeatures ---
-                                        let snap = features.snapshot();
-                                        eprintln!(
-                                            "📸 [{}][{}] features.snapshot() ({} entries):",
-                                            ts_wallclock(),
-                                            sym_msg,
-                                            snap.len()
-                                        );
-                                        for entry in snap.iter() {
-                                            eprintln!("   • {} = {:.6}", entry.key(), entry.value());
-                                        }
-                                    
-                                        // --- Print exported feature buffer values ---
-                                        eprintln!(
-                                            "📊 [{}][{}] feature buffer ({} entries):",
-                                            ts_wallclock(),
-                                            sym_msg,
-                                            feat_buffer.len()
-                                        );
-                                        for (name, val) in feature_names.iter().zip(feat_buffer.iter()) {
-                                            eprintln!("   • {} = {:.6}", name, val);
-                                        }
-                                    }
+                                    // --- Print exported feature buffer values ---
+                                    //    eprintln!(
+                                    //        "📊 [{}][{}] feature buffer ({} entries):",
+                                    //        ts_wallclock(),
+                                    //        sym_msg,
+                                    //        feat_buffer.len()
+                                    //    );
+                                    //    for (name, val) in feature_names.iter().zip(feat_buffer.iter()) {
+                                    //        eprintln!("   • {} = {:.6}", name, val);
+                                    //    }
 
                                     if tx
                                         .send(InferMsg {
@@ -258,6 +242,7 @@ pub fn spawn_trades_loop(
 }
 
 
+
 /// 🧮 Inference + order control loop
 pub fn spawn_inference_loop(
     symbol: String,                       // e.g. "ETH"
@@ -266,6 +251,7 @@ pub fn spawn_inference_loop(
     theo: Arc<AtomicTheo>,                // ✅ shared atomic theo
     strategy: Arc<AtomicStrategy>,        // ✅ atomic strategy
     orders: Arc<OrderBook>,               // ✅ shared atomic orderbook
+    spot_state: Arc<AtomicPriceState>,
     perp_state: Arc<AtomicPriceState>,    // ✅ live market price state
     fx_state: Arc<AtomicPriceState>,
     bv_state: Arc<AtomicPriceState>,      // ✅ Bitvavo market state
@@ -277,7 +263,7 @@ pub fn spawn_inference_loop(
         let sym_upper = symbol.to_uppercase();
 
         // Load ONNX model for this symbol
-        let model_path = format!("models/lgbm_perp_{}USDT_TRADES.onnx", sym_upper);
+        let model_path = format!("models/lgbm_eth_spot_trades2.onnx");
         let model_path_static: &'static str = Box::leak(model_path.into_boxed_str());
         let environment: &'static Environment = Box::leak(Box::new(
             Environment::builder().with_name("inference-env").build().unwrap(),
@@ -323,16 +309,18 @@ pub fn spawn_inference_loop(
             theo.update_prediction(pred);
 
             // Pull live mid-price from perpetual & FX
-            let mid_perp = perp_state.mid();
+            let mid_spot = spot_state.mid();
             let mid_fx = fx_state.mid();
-            let mid = mid_perp / mid_fx;
+            let mid = mid_spot / mid_fx;
 
             // Pull tick size from strategy
             let tick_size = 0.01;
 
+            let mkt = format!("{}-EUR", symbol.to_uppercase());
+
             /// Call taker (IOC) strategy (atomic)
-            update_orders(
-                &symbol,
+            quote_strategy(
+                &mkt,
                 mid,
                 pred,
                 bv_state.clone(),
@@ -340,10 +328,9 @@ pub fn spawn_inference_loop(
                 theo.clone(),
                 strategy.clone(),
                 tick_size,
-            );
-            
+            );    
 
-            println!("🧮 [{}][{}][+{:06}µs] Pred {:.6} | took {:.3} ms | end2end {}µs | mid {:.2}", ts_wallclock(), sym, rel_us, pred, infer_ms, end2end_us, mid);
+            //println!("🧮 [{}][{}][+{:06}µs] Pred {:.6} | took {:.3} ms | end2end {}µs | mid {:.2}", ts_wallclock(), sym, rel_us, pred, infer_ms, end2end_us, mid);
 
         }
 
@@ -355,6 +342,7 @@ pub fn spawn_inference_loop(
 /// and the inference thread pinned to separate CPU cores.
 pub fn spawn_binance_futures_trade_ws_pinned(
     symbol: String,                        // e.g. "ETH"
+    spot_state: Arc<AtomicPriceState>,     // market price state
     perp_state: Arc<AtomicPriceState>,     // market price state
     fx_state: Arc<AtomicPriceState>,       // FX conversion
     bv_state: Arc<AtomicPriceState>,       // Bitvavo market tick
@@ -372,6 +360,7 @@ pub fn spawn_binance_futures_trade_ws_pinned(
     // Spawn WS → feature generator
     spawn_trades_loop(
         symbol.clone(),
+        spot_state.clone(),
         perp_state.clone(),
         spans.clone(),
         ws_core,
@@ -386,6 +375,7 @@ pub fn spawn_binance_futures_trade_ws_pinned(
         theo.clone(),
         strategy.clone(),
         orders.clone(),
+        spot_state.clone(),
         perp_state.clone(),
         fx_state.clone(),
         bv_state.clone(),
