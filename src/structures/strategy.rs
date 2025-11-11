@@ -51,10 +51,10 @@ impl AtomicStrategy {
             max_position: Arc::new(AtomicF64::new(2.0)),
             size: Arc::new(AtomicF64::new(0.0020)),
 
-            bid_offset: Arc::new(AtomicF64::new(0.0001)),
-            sell_offset: Arc::new(AtomicF64::new(0.0001)),
-            retention: Arc::new(AtomicF64::new(0.000025)),
-            skew_per_sz: Arc::new(AtomicF64::new(0.000025)),
+            bid_offset: Arc::new(AtomicF64::new(0.00008)),
+            sell_offset: Arc::new(AtomicF64::new(0.00008)),
+            retention: Arc::new(AtomicF64::new(0.00001)),
+            skew_per_sz: Arc::new(AtomicF64::new(0.00001)),
 
 
             buy_trade_count: Arc::new(AtomicF64::new(0.0)),

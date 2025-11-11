@@ -96,7 +96,7 @@ pub fn update_order_status(
 
     // 5️⃣ Ensure order exists (create only if missing)
     if !orders.orders.contains_key(&cid) {
-        let main_symbol = &strat.symbol;
+        let main_symbol = market;
 
         // Check if Bitvavo market matches our active symbol
         let is_valid_market =
@@ -124,10 +124,9 @@ pub fn update_order_status(
         let mut info = OrderInfo::new(&cid, main_symbol, side, 0.0, 0.0, "LIMIT");
         info.id = order_id.unwrap_or_default().to_string();
         info.inflight.store(true, Ordering::Relaxed);
-        orders.insert(Arc::new(info));
+        //orders.insert(Arc::new(info)); //for now donm't create orders automatically at least check whether it was maybe a create cancel or something else
     }
 
-    // 6️⃣ Update fields + handle status transitions
     // 6️⃣ Update fields + handle status transitions
 if let Some(entry) = orders.orders.get(&cid) {
     let o = entry.value();
@@ -194,9 +193,10 @@ fn apply_status(o: &OrderInfo, new: InternalOrderStatus) {
     };
 
     if should_update {
-        o.status.store(new as u64, Ordering::Relaxed);
+        //println!("{:?}",new);
+        o.set_status(new);
 
-        // inflight flag logic
+        // 🔁 inflight flag logic
         if is_terminal(&new) {
             o.inflight.store(false, Ordering::Relaxed);
         } else if matches!(new, New | Pending | Live | PartiallyFilled) {

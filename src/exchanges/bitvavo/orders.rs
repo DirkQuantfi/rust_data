@@ -1,18 +1,29 @@
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use crate::exchanges::bitvavo::client::{BitvavoWebSocketClient, BV_WS_CLIENT};
+use crate::utils::ts;
+
+use crate::structures::orders::{OrderBook, OrderInfo};
+
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task;
+use std::sync::atomic::Ordering;
+use crate::structures::InternalOrderStatus;
+use dashmap::DashMap;
 
 impl BitvavoWebSocketClient {
     // ─── Global Send Helper ───────────────────────────────────────────
     pub async fn send_via_global(&self, msg: String) -> Result<()> {
-        if let Some(tx) = BV_WS_CLIENT.get() {
-            tx.send(msg).map_err(|e| anyhow!(e.to_string()))
+        if let Some(sender) = BV_WS_CLIENT.get() {
+            sender
+                .send(msg)
+                .map_err(|e| anyhow!("❌ WebSocket send failed: {}", e))
         } else {
             anyhow::bail!("❌ Global Bitvavo sender missing");
         }
     }
 
-    // ─── Create Order (with optional postOnly) ────────────────────────────────
     pub async fn create_order(
         &self,
         market: &str,
@@ -21,7 +32,7 @@ impl BitvavoWebSocketClient {
         amount: &str,
         tif: &str,
         client_order_id: &str,
-        post_only: bool, // ✅ new argument
+        post_only: bool,
     ) -> Result<String> {
         let msg = json!({
             "action": "privateCreateOrder",
@@ -31,23 +42,29 @@ impl BitvavoWebSocketClient {
             "amount": amount,
             "price": price,
             "timeInForce": tif,
-            "postOnly": post_only, // ✅ ensures it will not take liquidity
+            "postOnly": post_only,
             "clientOrderId": client_order_id,
             "operatorId": 1000
         });
-
+    
+        let human_ts = ts();
+    
+        println!(
+            "[{}] CREATE | id={} qty={} side={} price={} market={} tif={} postOnly={}",
+            human_ts, client_order_id, amount, side, price, market, tif, post_only
+        );
+    
         self.send_via_global(msg.to_string()).await?;
         Ok(client_order_id.to_string())
     }
 
-    // ─── Update Order (with optional postOnly) ────────────────────────────────
     pub async fn update_order(
         &self,
         market: &str,
         client_order_id: &str,
         price: &str,
         amount: &str,
-        post_only: bool, // ✅ new argument
+        post_only: bool,
     ) -> Result<()> {
         let msg = json!({
             "action": "privateUpdateOrder",
@@ -55,10 +72,17 @@ impl BitvavoWebSocketClient {
             "clientOrderId": client_order_id,
             "price": price,
             "amount": amount,
-            "postOnly": post_only, // ✅ ensure update respects maker-only rule
+            "postOnly": post_only,
             "operatorId": 1000,
         });
-
+    
+        let human_ts = ts();
+    
+        println!(
+            "[{}] UPDATE | id={} qty={} price={} market={} postOnly={}",
+            human_ts, client_order_id, amount, price, market, post_only
+        );
+    
         self.send_via_global(msg.to_string()).await?;
         Ok(())
     }
@@ -71,6 +95,13 @@ impl BitvavoWebSocketClient {
             "clientOrderId": client_order_id,
             "operatorId": 1000,
         });
+
+        let human_ts = ts();
+
+        println!(
+            "[{}] cancel | id={} market={}",
+            human_ts, client_order_id, market
+        );
 
         self.send_via_global(msg.to_string()).await?;
         Ok(())

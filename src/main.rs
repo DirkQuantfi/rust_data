@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
                 orders.print();
                 
                 orders.cleanup_filled_and_cancelled();
-                //orders.cancel_if_excessive_orders();
+                orders.cleanup_stale_orders(1000);
                 strat.log_trade_stats();
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }

@@ -7,8 +7,7 @@ use crate::structures::orders::{OrderBook, OrderInfo, InternalOrderStatus};
 use crate::structures::{AtomicTheo, AtomicPriceState, AtomicStrategy};
 use crate::utils::RUNTIME;
 
-const VERBOSE_LOGGING: bool = true;
-
+const VERBOSE_LOGGING: bool = false;
 
 pub fn quote_strategy(
     market: &str,
@@ -89,17 +88,31 @@ pub fn quote_strategy(
         if let Some((cid, px)) = actives.first() {
             let (lower, upper) = if side == "buy" {
                 (
-                    theo_px * (1.0 - (bid_offset + retention)),
-                    theo_px * (1.0 - (bid_offset - retention)),
+                    px * (1.0 - ( retention)),
+                    px * (1.0 + ( retention)),
                 )
             } else {
                 (
-                    theo_px * (1.0 + (sell_offset - retention)),
-                    theo_px * (1.0 + (sell_offset + retention)),
+                    px * (1.0 - (retention)),
+                    px * (1.0 + (retention)),
                 )
             };
 
-            if new_px < lower || new_px > upper || (*px - new_px).abs() > f64::EPSILON {
+            //if VERBOSE_LOGGING {
+            //    println!(
+            //        "🔎 [{}] Existing {} order {} @ {:.5} | band=[{:.5}, {:.5}] | new_px={:.5} | Δ={:.5}",
+            //        market,
+            //        side,
+            //        cid,
+            //        px,
+            //        lower,
+            //        upper,
+            //        new_px,
+            //        (new_px - *px)
+            //    );
+            // }
+
+            if new_px < lower || new_px > upper {
                 if VERBOSE_LOGGING {
                     println!("🔁 [{}] Updating {} order {} → {:.2}", market, side, cid, new_px);
                 }
@@ -109,6 +122,7 @@ pub fn quote_strategy(
                     o.intent_price.store(new_px, Ordering::Relaxed);
                     o.status.store(InternalOrderStatus::Pending as u64, Ordering::Relaxed);
                     o.inflight.store(true, Ordering::Relaxed);
+                    o.update_update_time(); // ✅ only bump if behind status update
                 }
 
                 if let Some(global_client) = BITVAVO_CLIENT.get() {
@@ -143,6 +157,7 @@ pub fn quote_strategy(
         info.status.store(InternalOrderStatus::Pending as u64, Ordering::Relaxed);
         info.inflight.store(true, Ordering::Relaxed);
         info.intent_price.store(new_px, Ordering::Relaxed);
+        info.update_update_time(); // ✅ mark as just updated
         orders.insert(info.clone());
 
         if VERBOSE_LOGGING {
