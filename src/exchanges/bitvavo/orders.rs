@@ -13,14 +13,20 @@ use crate::structures::InternalOrderStatus;
 use dashmap::DashMap;
 
 impl BitvavoWebSocketClient {
-    // ─── Global Send Helper ───────────────────────────────────────────
+    
     pub async fn send_via_global(&self, msg: String) -> Result<()> {
-        if let Some(sender) = BV_WS_CLIENT.get() {
-            sender
-                .send(msg)
-                .map_err(|e| anyhow!("❌ WebSocket send failed: {}", e))
+        // Access global WS sender safely
+        if let Some(lock) = BV_WS_CLIENT.get() {
+            let guard = lock.read().unwrap(); // acquire read lock
+            if let Some(sender) = guard.as_ref() {
+                sender
+                    .send(msg)
+                    .map_err(|e| anyhow!("❌ WebSocket send failed: {}", e))
+            } else {
+                Err(anyhow!("❌ Bitvavo sender inactive (None)"))
+            }
         } else {
-            anyhow::bail!("❌ Global Bitvavo sender missing");
+            Err(anyhow!("❌ Global Bitvavo sender not initialized"))
         }
     }
 

@@ -5,7 +5,7 @@ use hmac::Hmac;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::net::ToSocketAddrs;
-use std::sync::{Arc};
+use std::sync::{Arc, RwLock}; // CHG: add RwLock
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -33,12 +33,12 @@ type HmacSha256 = Hmac<Sha256>;
 
 // ─── Global Singletons ───────────────────────────────────────────────
 pub static BITVAVO_CLIENT: OnceCell<Arc<Mutex<BitvavoWebSocketClient>>> = OnceCell::new();
-pub static BV_WS_CLIENT:   OnceCell<UnboundedSender<String>>            = OnceCell::new();
+// CHG: wrap sender so we can safely replace it on reconnect
+pub static BV_WS_CLIENT: OnceCell<RwLock<Option<UnboundedSender<String>>>> = OnceCell::new();
 
 // One-time init guard + reconnect cooldown
 static BITVAVO_INIT_DONE:  AtomicBool = AtomicBool::new(false);
 static LAST_RECONNECT_TS:  AtomicU64  = AtomicU64::new(0);
-
 
 // ─── Init & Run ─────────────────────────────────────────────────────
 pub async fn init_bitvavo_client(
@@ -61,10 +61,14 @@ pub async fn init_bitvavo_client(
     println!("⚙️ Starting Bitvavo WS loop...");
     let sender = spawn_ws_loop(write, read, strat.clone(), orders.clone(), client.clone());
 
-    if BV_WS_CLIENT.set(sender.clone()).is_err() {
-        eprintln!("⚠️ BV_WS_CLIENT already initialized!");
+    // CHG: initialize or update the global sender safely
+    if let Some(lock) = BV_WS_CLIENT.get() {
+        let mut guard = lock.write().unwrap();
+        *guard = Some(sender.clone());
+        println!("♻️ Updated BV_WS_CLIENT sender (init)");
     } else {
-        println!("✅ BV_WS_CLIENT global sender ready");
+        BV_WS_CLIENT.set(RwLock::new(Some(sender.clone()))).ok();
+        println!("✅ BV_WS_CLIENT global sender initialized");
     }
 
     if BITVAVO_CLIENT.set(client.clone()).is_err() {
@@ -99,7 +103,7 @@ fn spawn_ws_loop(
                 Some(in_msg) = read.next() => {
                     match in_msg {
                         Ok(Message::Text(txt)) => {
-                            //println!("[{}] 📩 RAW → {}", Utc::now().format("%H:%M:%S%.3f"), txt);
+                            // println!("[{}] 📩 RAW → {}", Utc::now().format("%H:%M:%S%.3f"), txt);
                             match serde_json::from_str::<Value>(&txt) {
                                 Ok(val) => handle_bitvavo_message(val, &strat, &orders),
                                 Err(e) => eprintln!("⚠️ [PARSE ERROR] {}", e),
@@ -124,7 +128,7 @@ fn spawn_ws_loop(
 
                 Some(msg) = rx.recv() => {
                     if let Err(e) = write.send(Message::Text(msg)).await {
-                        eprintln!("❌ [WS SEND ERROR] {:?}", e);
+                        eprintln!("❌ [WS SEND ERROR] {:?} — closing loop", e);
                         break;
                     }
                 }
@@ -137,6 +141,13 @@ fn spawn_ws_loop(
         }
 
         println!("🛑 Bitvavo WS handler stopped");
+
+        // CHG: mark sender as inactive so callers won’t try to send into a closed channel
+        if let Some(lock) = BV_WS_CLIENT.get() {
+            let mut guard = lock.write().unwrap();
+            *guard = None;
+            eprintln!("🔒 BV_WS_CLIENT sender cleared (None)");
+        }
 
         if can_reconnect() {
             let client = client.clone();
@@ -153,7 +164,6 @@ fn spawn_ws_loop(
 
     tx
 }
-
 
 fn can_reconnect() -> bool {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -192,35 +202,35 @@ impl BitvavoWebSocketClient {
         let url = Url::parse(&self.endpoint)?;
         let proxy_url = std::env::var("BITVAVO_SOCKS5_URL")
             .map_err(|_| anyhow!("Missing BITVAVO_SOCKS5_URL in .env"))?;
-    
+
         println!("🌐 Connecting to Bitvavo via SOCKS5 proxy...");
         println!("🔌 Proxy: {}", proxy_url);
-    
+
         // SOCKS5 tunnel to ws.bitvavo.com:443
         let proxy_parts = proxy_url.trim_start_matches("socks5h://");
         let proxy_addr = proxy_parts
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| anyhow!("Invalid proxy address"))?;
-    
+
         let socks_stream = Socks5Stream::connect(proxy_addr, "ws.bitvavo.com:443").await?;
         println!("✅ SOCKS5 tunnel established");
-    
+
         // TLS handshake
         let connector = TlsConnector::from(native_tls::TlsConnector::new()?);
         let tls_stream = connector.connect("ws.bitvavo.com", socks_stream).await?;
         println!("🔐 TLS handshake complete");
-    
+
         // WebSocket handshake
         let (mut ws_stream, _) = client_async(url.clone(), tls_stream).await?;
         println!("✅ WebSocket handshake successful");
-    
+
         // Authentication
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_millis() as i64;
         let signature = self.create_signature(timestamp);
-    
+
         let auth_msg = json!({
             "action": "authenticate",
             "key": self.api_key,
@@ -228,13 +238,13 @@ impl BitvavoWebSocketClient {
             "timestamp": timestamp,
             "window": self.access_window,
         });
-    
+
         println!("🔐 Sending authentication message...");
         ws_stream.send(Message::Text(auth_msg.to_string())).await?;
-    
+
         println!("⏳ Waiting for authentication confirmation...");
         let mut authenticated = false;
-    
+
         while let Some(msg) = ws_stream.next().await {
             match msg {
                 Ok(Message::Text(txt)) => {
@@ -255,26 +265,24 @@ impl BitvavoWebSocketClient {
                 }
             }
         }
-    
+
         if !authenticated {
             return Err(anyhow!("❌ Authentication failed or timed out"));
         }
-    
-        // Subscribe to private channels (with required `markets`)
+
+        // Subscribe to private channels (Bitvavo requires `markets` for these)
         let market = std::env::var("BV_MARKET").unwrap_or_else(|_| "ETH-EUR".to_string());
         let sub_msg = json!({
             "action": "subscribe",
             "channels": [
-                { "name": "account", "markets": [market] },
-                //{ "name": "orders",  "markets": [market] },
-                //{ "name": "fills",   "markets": [market] }
+                { "name": "account", "markets": [market] }
             ]
         });
-    
+
         println!("📡 Subscribing to Bitvavo private channels for {market}...");
         ws_stream.send(Message::Text(sub_msg.to_string())).await?;
         println!("✅ Subscribed to private channels (account, orders, fills)");
-    
+
         Ok(ws_stream)
     }
 
@@ -304,10 +312,14 @@ impl BitvavoWebSocketClient {
                         Arc::new(Mutex::new(self.clone_for_reconnect())),
                     );
 
-                    if BV_WS_CLIENT.set(sender.clone()).is_err() {
-                        println!("ℹ️  Reusing existing BV_WS_CLIENT sender after reconnect");
+                    // CHG: safely update/replace the global sender
+                    if let Some(lock) = BV_WS_CLIENT.get() {
+                        let mut guard = lock.write().unwrap();
+                        *guard = Some(sender.clone());
+                        println!("✅ BV_WS_CLIENT sender updated after reconnect");
                     } else {
-                        println!("✅ BV_WS_CLIENT re-initialized after reconnect");
+                        BV_WS_CLIENT.set(RwLock::new(Some(sender.clone()))).ok();
+                        println!("✅ BV_WS_CLIENT initialized after reconnect");
                     }
 
                     println!("✅ Bitvavo reconnected and authenticated!");
