@@ -17,6 +17,8 @@ use rust_lgbm::exchanges::bitvavo::market::{spawn_bitvavo_feed_atomic};
 use rust_lgbm::exchanges::binance::perp::trades::spawn_binance_futures_trade_ws_pinned;
 use rust_lgbm::exchanges::binance::perp::{spawn_bookticker_with_drain};
 use rust_lgbm::exchanges::binance::spot::spawn_binance_spot_sync;
+use rust_lgbm::exchanges::binance::spot::trades::spawn_binance_spot_and_fut_sync;
+
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,7 +35,7 @@ async fn main() -> Result<()> {
     // === 2️⃣ Create shared state BEFORE Bitvavo init ===
     let strat       = Arc::new(AtomicStrategy::new(ul));
     let orders      = Arc::new(OrderBook::new());
-    let spans       = vec![5,50, 500, 5000];
+    let spans       = vec![10, 100, 1000];
     let fx_state    = Arc::new(AtomicPriceState::default());
     let bv_state    = Arc::new(AtomicPriceState::default());
     let perp_state  = Arc::new(AtomicPriceState::default());
@@ -67,10 +69,9 @@ async fn main() -> Result<()> {
     
     let core_bin_trades = CoreId { id: 1 }; // pick an available core
 
-    spawn_binance_futures_trade_ws_pinned("ETH".to_string(),spot_state.clone(), perp_state.clone(), fx_state.clone(), bv_state.clone(), spans.clone(), theo.clone(), strat.clone(), orders.clone());
-
-    // === 6️⃣ Launch Binance Futures WS ===
-    println!("🚀 Starting Binance Futures WS...");
+    // 🧠 Start unified Spot + Futures threads with shared inference
+    spawn_binance_spot_and_fut_sync(ul.to_string(), spot_state.clone(),fx_state.clone(),perp_state.clone(), bv_state.clone(),spans.clone(), theo.clone(), strat.clone(), orders.clone(), );
+    println!("🚀 Binance Spot+Futures inference module launched for ETH");    
 
     // === 8️⃣ Periodic diagnostics ===
     {
@@ -79,11 +80,13 @@ async fn main() -> Result<()> {
   
         tokio::spawn(async move {
             loop {
+                let spot_state = spot_state.clone();  // e.g. ETH/USDT
+                let fx_state = fx_state.clone();      // e.g. USDT/EUR
+                strat.update_mark_price(&spot_state, &fx_state);
                 spot_state.print_snapshot();
                 perp_state.print_snapshot();
                 bv_state.print_snapshot();
-                let mid=bv_state.mid();
-                strat.update_price(mid);
+               
                 fx_state.print_snapshot();
                 
                 orders.print();

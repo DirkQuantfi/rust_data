@@ -175,6 +175,7 @@ pub fn spawn_trades_loop(
                                         price,
                                         qty,
                                         &side,
+                                        "spot", 
                                     );
 
                                     features.fill_feature_buffer(&feature_names, &mut feat_buffer);

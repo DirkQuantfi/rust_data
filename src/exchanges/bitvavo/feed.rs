@@ -295,6 +295,7 @@ pub fn handle_fill_event(
             // fully filled
             o.status.store(InternalOrderStatus::Filled as u64, Ordering::Relaxed);
             o.inflight.store(false, Ordering::Relaxed);
+
         } else {
             // still open
             o.status.store(InternalOrderStatus::PartiallyFilled as u64, Ordering::Relaxed);

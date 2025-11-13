@@ -84,10 +84,10 @@ impl BitvavoWebSocketClient {
     
         let human_ts = ts();
     
-        println!(
-            "[{}] UPDATE | id={} qty={} price={} market={} postOnly={}",
-            human_ts, client_order_id, amount, price, market, post_only
-        );
+        //println!(
+        //    "[{}] UPDATE | id={} qty={} price={} market={} postOnly={}",
+        //    human_ts, client_order_id, amount, price, market, post_only
+        //);
     
         self.send_via_global(msg.to_string()).await?;
         Ok(())
@@ -104,10 +104,10 @@ impl BitvavoWebSocketClient {
 
         let human_ts = ts();
 
-        println!(
-            "[{}] cancel | id={} market={}",
-            human_ts, client_order_id, market
-        );
+        //println!(
+        //    "[{}] cancel | id={} market={}",
+        //    human_ts, client_order_id, market
+        //);
 
         self.send_via_global(msg.to_string()).await?;
         Ok(())

@@ -188,6 +188,6 @@ fn side_busy(orders: &OrderBook, market: &str, side: &str) -> bool {
 
         o.symbol.eq_ignore_ascii_case(market)
             && o.side.eq_ignore_ascii_case(side)
-            && (matches!(st, New | Pending | Live | PartiallyFilled | Filled) || inflight)
+            && (matches!(st, New | Pending | Live | PartiallyFilled ) || inflight)
     })
 }

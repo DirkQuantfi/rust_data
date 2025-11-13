@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use atomic_float::AtomicF64;
 use std::sync::atomic::Ordering;
+use crate::structures::AtomicPriceState;
 
 
 /// ⚡ Minimal atomic strategy struct for HFT core logic
@@ -51,8 +52,8 @@ impl AtomicStrategy {
             max_position: Arc::new(AtomicF64::new(2.0)),
             size: Arc::new(AtomicF64::new(0.0020)),
 
-            bid_offset: Arc::new(AtomicF64::new(0.00008)),
-            sell_offset: Arc::new(AtomicF64::new(0.00008)),
+            bid_offset: Arc::new(AtomicF64::new(0.0002)),
+            sell_offset: Arc::new(AtomicF64::new(0.0002)),
             retention: Arc::new(AtomicF64::new(0.00001)),
             skew_per_sz: Arc::new(AtomicF64::new(0.00001)),
 
@@ -133,10 +134,19 @@ impl AtomicStrategy {
         self.pnl.store(pnl, Ordering::Relaxed);
     }
 
-    /// 🧩 Update theo bid/ask atomically
-    pub fn update_price(&self, mid: f64) {
-        self.price.store(mid, Ordering::Relaxed);
-        
+    /// 🧩 Update theo price based on spot + FX mid conversion (e.g. USDT→EUR)
+pub fn update_mark_price(
+    &self,
+    spot_state: &Arc<AtomicPriceState>,
+    fx_state: &Arc<AtomicPriceState>,
+    ) {
+    // snapshot both price states
+    let mid_spot = spot_state.mid();
+    let mid_fx = fx_state.mid();
+    let mid_eur = mid_spot / mid_fx;
+
+    // store atomically
+    self.price.store(mid_eur, Ordering::Relaxed);
     }
 
     /// 🧩 Update theo bid/ask atomically
