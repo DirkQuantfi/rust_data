@@ -1,109 +1,111 @@
 use anyhow::Result;
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
-use dashmap::DashMap;
-use dotenvy::dotenv;
+use std::{
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
 use tracing_subscriber::EnvFilter;
-use std::time::Instant;
+use core_affinity::CoreId;
+use dotenvy::dotenv;
 
-use rust_lgbm::structures::atomic_price::{AtomicPriceState};
-use rust_lgbm::structures::price_state::{PriceState};
-use rust_lgbm::structures::{AtomicStrategy, AtomicFeatures,AtomicTheo};
-use rust_lgbm::structures::orders::OrderBook;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 
+use rust_lgbm::structures::atomic_price::AtomicPriceState;
+use rust_lgbm::exchanges::bitvavo::bookticker::spawn_bitvavo_feed_atomic;
+use rust_lgbm::exchanges::binance::bookticker::spawn_binance_bookticker_sync_spinning;
+use rust_lgbm::exchanges::binance::trades::spawn_binance_spot_and_fut_sync;
+use rust_lgbm::logger::logger::spawn_async_logger;
 
-use rust_lgbm::exchanges::bitvavo::client::{init_bitvavo_client, BV_WS_CLIENT};
-use rust_lgbm::exchanges::bitvavo::market::{spawn_bitvavo_feed_atomic};
-use rust_lgbm::exchanges::binance::perp::trades::spawn_binance_futures_trade_ws_pinned;
-use rust_lgbm::exchanges::binance::perp::{spawn_bookticker_with_drain};
-use rust_lgbm::exchanges::binance::spot::spawn_binance_spot_sync;
-use rust_lgbm::exchanges::binance::spot::trades::spawn_binance_spot_and_fut_sync;
+fn main() -> Result<()> {
 
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    const ul: &str = "ETH";
-
-    // === 1️⃣ Load env + setup logging ===
-    dotenv().ok();
+    dotenv().ok(); 
+    // ---------------------------------------------------------
+    // Logging
+    // ---------------------------------------------------------
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
         .compact()
         .init();
 
-    // === 2️⃣ Create shared state BEFORE Bitvavo init ===
-    let strat       = Arc::new(AtomicStrategy::new(ul));
-    let orders      = Arc::new(OrderBook::new());
-    let spans       = vec![10, 100, 1000];
-    let fx_state    = Arc::new(AtomicPriceState::default());
-    let bv_state    = Arc::new(AtomicPriceState::default());
-    let perp_state  = Arc::new(AtomicPriceState::default());
-    let spot_state  = Arc::new(AtomicPriceState::default());
-    let theo        = Arc::new(AtomicTheo::new());
+    CryptoProvider::install_default(aws_lc_rs::default_provider())
+        .expect("Failed to install AWS-LC-RS provider");
 
-    // === 3️⃣ Define symbols ===
-    let fx_symbol   = "EURUSDT".to_string();
-    let bv_symbol       = format!("{}-EUR", ul);
-    let perp_symbol  = vec![ul];
-    let spot_symbol   = format!("{}USDT", ul);
+    const UL: &str = "ETH";
 
+    // ---------------------------------------------------------
+    // Shared atomic market states
+    // ---------------------------------------------------------
+    let spans      = vec![10, 100, 1000];
+    let fx_state   = Arc::new(AtomicPriceState::default());
+    let bv_state   = Arc::new(AtomicPriceState::default());
+    let perp_state = Arc::new(AtomicPriceState::default());
+    let spot_state = Arc::new(AtomicPriceState::default());
 
-    // === 3️⃣ Connect to Bitvavo via SOCKS5 proxy ===
-    println!("🚀 Connecting Bitvavo client...");
-    init_bitvavo_client(strat.clone(), orders.clone()).await?;
-    println!("✅ Bitvavo connected & authenticated");
+    // ---------------------------------------------------------
+    // Symbols
+    // ---------------------------------------------------------
+    let fx_symbol   = "EURUSDT".to_string();        
+    let ul_symbol   = format!("{}USDT", UL);        
+    let bv_symbol   = format!("{}-EUR", UL);        
 
-    // === 7️⃣ Launch Bitvavo public ticker feed ===
+    // ---------------------------------------------------------
+    // Logger thread
+    // ---------------------------------------------------------
+    let logger_tx = spawn_async_logger();
+
+    println!("=======================================================");
+    println!("   🚀 Launching ALL FEEDS (FULL SYNC MODE)");
+    println!("=======================================================");
+
+    // ---------------------------------------------------------
+    // 1) BINANCE BOOKTICKER (spinning TLS)
+    // ---------------------------------------------------------
+    let core_book = CoreId { id: 2 };
+
+    println!("🚀 Starting Binance BookTicker TLS feeds…");
+
+    spawn_binance_bookticker_sync_spinning("binance-futures".into(), ul_symbol.clone(), perp_state.clone(), Some(core_book));
+    spawn_binance_bookticker_sync_spinning("binance".into(),         ul_symbol.clone(), spot_state.clone(), Some(core_book));
+    spawn_binance_bookticker_sync_spinning("binance".into(),         fx_symbol.clone(), fx_state.clone(),   Some(core_book));
+
+    // --- Bitvavo ticker ---
     spawn_bitvavo_feed_atomic(bv_symbol.clone(), bv_state.clone());
-  
-    // === 5️⃣ Launch Binance Spot WS (atomic) ===
-    println!("🚀 Starting Binance Spot WS for {} and {}", fx_symbol,spot_symbol);
-    spawn_binance_spot_sync(fx_symbol.clone(), fx_state.clone());
-    spawn_binance_spot_sync(spot_symbol.clone(), spot_state.clone());
-    
-    use core_affinity::CoreId;
 
-    let core_bin_book = CoreId { id: 1 };
-    spawn_bookticker_with_drain("eth".to_string(), perp_state.clone(), core_bin_book);
-    
-    let core_bin_trades = CoreId { id: 1 }; // pick an available core
+    // ---------------------------------------------------------
+    // WS + INFER CORES
+    // ---------------------------------------------------------
+    let cores = core_affinity::get_core_ids().unwrap();
 
-    // 🧠 Start unified Spot + Futures threads with shared inference
-    spawn_binance_spot_and_fut_sync(ul.to_string(), spot_state.clone(),fx_state.clone(),perp_state.clone(), bv_state.clone(),spans.clone(), theo.clone(), strat.clone(), orders.clone(), );
-    println!("🚀 Binance Spot+Futures inference module launched for ETH");    
+    let ws_core    = cores[1]; // WebSocket spin threads
+    let infer_core = cores[2]; // ONNX inference
 
-    // === 8️⃣ Periodic diagnostics ===
-    {
-        let strat_clone    = strat.clone();
-        let orders_clone   = orders.clone();       
-  
-        tokio::spawn(async move {
-            loop {
-                let spot_state = spot_state.clone();  // e.g. ETH/USDT
-                let fx_state = fx_state.clone();      // e.g. USDT/EUR
-                strat.update_mark_price(&spot_state, &fx_state);
-                spot_state.print_snapshot();
-                perp_state.print_snapshot();
-                bv_state.print_snapshot();
-               
-                fx_state.print_snapshot();
-                
-                orders.print();
-                
-                orders.cleanup_filled_and_cancelled();
-                orders.cleanup_stale_orders(1000);
-                strat.log_trade_stats();
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        });
-    }
+    // ---------------------------------------------------------
+    // 2) BINANCE SPOT + FUT TRADES
+    // ---------------------------------------------------------
+    spawn_binance_spot_and_fut_sync(
+        UL.to_string(),
+        spot_state.clone(),
+        fx_state.clone(),
+        perp_state.clone(),
+        bv_state.clone(),
+        spans.clone(),
+        ws_core,
+        infer_core,
+        logger_tx.clone(),
+    );
 
-    // === 9️⃣ Keep process alive ===
+    // ---------------------------------------------------------
+    // Keep alive + snapshot printer
+    // ---------------------------------------------------------
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+       thread::sleep(Duration::from_secs(60));
+
+        //println!("-------------------------------------------------");
+        //perp_state.print_snapshot();
+        //spot_state.print_snapshot();
+        //fx_state.print_snapshot();
+        //println!("-------------------------------------------------");
     }
 }
-
-
-

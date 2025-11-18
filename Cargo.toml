@@ -1,75 +1,79 @@
 [package]
 name = "rust_lgbm"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
 
 [[bin]]
 name = "main"
 path = "src/main.rs"
 
-# === Core Dependencies ===================================================
+
 [dependencies]
-anyhow = "1.0"
-futures = "0.3"
-futures-util = "0.3"
-tokio = { version = "1", features = ["full"] }
+#==============================================================================
+# Sync WebSocket (Bitvavo/Binance Fix)
+# ============================================================================
+# UPGRADED tungstenite to 0.28 for stability/fixes.
+# FIXED rustls to 0.23 (the latest stable major version).
+tungstenite = { version = "0.28", features = ["rustls"] }
+rustls = { version = "0.23", features = ["aws_lc_rs"] }
+aws-lc-rs = "1"
+# FIXED: Corrected crate name from 'rustls-webpki-roots' to the correct 'webpki-roots'
+webpki-roots = "0.26"
+rustls-native-certs = "0.7"
+
+# === URL parsing ===
+url = "2.5"
 
 
-
-# === WebSocket + Networking ==============================================
-tokio-tungstenite = "0.20"
-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
-tokio-socks = "0.5"
-reqwest = { version = "0.12", features = ["socks", "json", "rustls-tls"] }
-url = "2"
-hex = "0.4"
-hmac = "0.12"
-sha2 = "0.10"
-base64 = "0.21"
-tokio-native-tls = "0.3"
-native-tls = "0.2"
-
-
-
-# === Serialization =======================================================
+# ============================================================================
+# Serialization
+# ============================================================================
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_with = "1.13"
+serde_with = "3.4"
 
-# === Logging + Tracing ===================================================
+# ============================================================================
+# Logging / Tracing
+# ============================================================================
 log = "0.4"
 env_logger = "0.11"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing = "0.1.40"
+tracing-subscriber = { version = "0.3.18", features = ["fmt", "env-filter"] }
 
-# === Utilities ===========================================================
-chrono = "0.4"
-time = "=0.3.39"
-once_cell = "1.21"
-uuid = { version = "1.4", features = ["v4"] }
-rand = "0.8"
-dotenv = "0.15"
-dotenvy = "0.15"
-parking_lot = "0.12"
-dashmap = "5"
+# ============================================================================
+# Utilities
+# ============================================================================
+chrono = "0.4.31"
+time = "0.3.39"
+once_cell = "1.19"
+uuid = { version = "1.6", features = ["v4"] }
+rand = "0.8.5"
+dotenv = "0.15.0"
+dotenvy = "0.15.7"
+parking_lot = "0.12.1"
+dashmap = "5.5"
 lazy_static = "1.4"
-urlencoding = "2.1"
-core_affinity = "0.5"
-smallvec = "1.13"
-approx = "0.5"
+urlencoding = "2.1.3"
+core_affinity = "0.8"
+smallvec = "1.13.1"
+approx = "0.5.1"
 strum_macros = "0.26"
 
-# === Machine Learning ====================================================
+# ============================================================================
+# Machine Learning (ONNX)
+# ============================================================================
 onnxruntime = "0.0.14"
-ort = { version = "2.0.0-rc.10", features = ["download-binaries", "ndarray"] }
-ndarray = "0.15"
+ndarray = "0.15.1"
 
-# === External SDKs =======================================================
-hyperliquid_rust_sdk = { git = "https://github.com/hyperliquid-dex/hyperliquid-rust-sdk.git" }
-ethers-core = "0.17"
+# ============================================================================
+# External SDKs
+# ============================================================================
+# FIXED: Aligned ethers-core/ethers to the stable 2.0.14 version.
+ethers-core = "2.0.14" 
 ethers = "2.0.14"
 alloy = "1.0.23"
 atomic_float = "1.1.0"
 watch = "0.2.3"
 crossbeam = "0.8.4"
 
+anyhow = "1.0.86"

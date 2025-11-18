@@ -1,2 +1,3 @@
-pub mod perp;
-pub mod spot;
+
+pub mod trades;
+pub mod bookticker;

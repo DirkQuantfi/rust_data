@@ -26,14 +26,16 @@ impl AtomicFeatures {
                 let ratio_key = format!("ewm_ratio_{}_{}_{}", sym, market_type, span);
                 let vwap_key = format!("ewm_vwap_all_{}_{}_{}", sym, market_type, span);
                 let vwap_dis_key = format!("vwap_minus_mid_{}_{}_{}", sym, market_type, span);
-                let ret_mid_key = format!("return_ewm_mid_{}_{}_{}", sym, market_type, span); // ✅ NEW
+                let ewm_mid_key = format!("ewm_mid_{}_{}_{}", sym, market_type, span); 
+                let ret_mid_key = format!("return_ewm_mid_{}_{}_{}", sym, market_type, span); 
     
                 self.values.entry(buy_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
                 self.values.entry(sell_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
                 self.values.entry(ratio_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
                 self.values.entry(vwap_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
                 self.values.entry(vwap_dis_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
-                self.values.entry(ret_mid_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0))); // ✅ NEW
+                self.values.entry(ewm_mid_key).or_insert_with(|| Arc::new(AtomicF64::new(2740.0))); 
+                self.values.entry(ret_mid_key).or_insert_with(|| Arc::new(AtomicF64::new(0.0))); 
             }
         }
     
@@ -130,6 +132,7 @@ impl AtomicFeatures {
                 let buy_key        = format!("ewm_buy_{}_{}", prefix, span);
                 let sell_key       = format!("ewm_sell_{}_{}", prefix, span);
                 let ratio_key      = format!("ewm_ratio_{}_{}", prefix, span);
+                let ewm_mid_key    = format!("ewm_mid_{}_{}", prefix, span);
                 let ret_mid_key    = format!("return_ewm_mid_{}_{}", prefix, span);
                 let vwap_key       = format!("ewm_vwap_all_{}_{}", prefix, span);
                 let vwap_dis_key   = format!("vwap_minus_mid_{}_{}", prefix, span);
@@ -140,7 +143,7 @@ impl AtomicFeatures {
                 let prev_buy  = self.values.get(&buy_key).unwrap().load(Ordering::Relaxed);
                 let prev_sell = self.values.get(&sell_key).unwrap().load(Ordering::Relaxed);
                 let prev_vwap = self.values.get(&vwap_key).unwrap().load(Ordering::Relaxed);
-                let prev_mid  = self.values.get(&ret_mid_key).unwrap().load(Ordering::Relaxed);
+                let prev_mid  = self.values.get(&ewm_mid_key).unwrap().load(Ordering::Relaxed);
 
                 // Compute EWM updates
                 let ewm_buy  = alpha * buy_vol  + (1.0 - alpha) * prev_buy;
@@ -155,9 +158,10 @@ impl AtomicFeatures {
                 let ewm_notional = alpha * total_notional + (1.0 - alpha) * prev_notional;
                 let ewm_volume = alpha * total_vol + (1.0 - alpha) * prev_vol;
                 let ewm_vwap = if ewm_volume > 0.0 { ewm_notional / ewm_volume } else { prev_vwap };
+                let ewm_mid = alpha * (mid) + (1.0 - alpha) * prev_mid;
                 let ewm_vwap_dislocation = ewm_vwap - mid;
 
-                let ret_mid = alpha * (mid - prev_mid) + (1.0 - alpha) * prev_mid;
+                let ret_mid = (mid-ewm_mid)/ewm_mid;
 
                 // Atomic store
                 self.values.get(&buy_key).unwrap().store(ewm_buy, Ordering::Relaxed);
@@ -165,6 +169,7 @@ impl AtomicFeatures {
                 self.values.get(&ratio_key).unwrap().store(ewm_ratio, Ordering::Relaxed);
                 self.values.get(&vwap_key).unwrap().store(ewm_vwap, Ordering::Relaxed);
                 self.values.get(&vwap_dis_key).unwrap().store(ewm_vwap_dislocation, Ordering::Relaxed);
+                self.values.get(&ewm_mid_key).unwrap().store(ewm_mid, Ordering::Relaxed);
                 self.values.get(&ret_mid_key).unwrap().store(ret_mid, Ordering::Relaxed);
             }
         }

@@ -54,7 +54,7 @@ impl AtomicStrategy {
 
             bid_offset: Arc::new(AtomicF64::new(0.0002)),
             sell_offset: Arc::new(AtomicF64::new(0.0002)),
-            retention: Arc::new(AtomicF64::new(0.00001)),
+            retention: Arc::new(AtomicF64::new(0.00005)),
             skew_per_sz: Arc::new(AtomicF64::new(0.00001)),
 
 
